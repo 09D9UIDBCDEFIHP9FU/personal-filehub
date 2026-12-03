@@ -1,21 +1,18 @@
-"use strict";
 
+"use strict";
 
 // =====================================
 // API HELPER
 // =====================================
 
 async function api(url, options = {}) {
-
   const res = await fetch(url, {
-
     ...options,
-
+    credentials: "same-origin",
     headers: {
       "Content-Type": "application/json",
       ...(options.headers || {})
     }
-
   });
 
   let data;
@@ -27,7 +24,7 @@ async function api(url, options = {}) {
   }
 
   if (res.status === 401) {
-    window.location.href = "/";
+    window.location.replace("/");
     throw new Error("Session expired.");
   }
 
@@ -44,17 +41,13 @@ async function api(url, options = {}) {
 // =====================================
 
 function setupPasswordToggle(buttonId, inputId, iconId) {
-
   const button = document.getElementById(buttonId);
   const input = document.getElementById(inputId);
   const icon = document.getElementById(iconId);
 
-  if (!button || !input || !icon) {
-    return;
-  }
+  if (!button || !input || !icon) return;
 
   button.addEventListener("click", () => {
-
     const showPassword = input.type === "password";
 
     input.type = showPassword ? "text" : "password";
@@ -75,23 +68,17 @@ function setupPasswordToggle(buttonId, inputId, iconId) {
     );
 
     icon.innerHTML = showPassword
-
-      // EYE OFF
       ? `
         <path d="M3 3l18 18"></path>
         <path d="M10.6 10.6a2 2 0 0 0 2.8 2.8"></path>
         <path d="M9.9 5.1A10.9 10.9 0 0 1 12 5c5 0 9.3 3.1 11 7a11 11 0 0 1-3.2 4.1"></path>
         <path d="M6.2 6.2A11.5 11.5 0 0 0 1 12c1.7 3.9 6 7 11 7 1.3 0 2.5-.2 3.6-.6"></path>
       `
-
-      // EYE ON
       : `
         <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"></path>
         <circle cx="12" cy="12" r="3"></circle>
       `;
-
   });
-
 }
 
 
@@ -117,32 +104,40 @@ setupPasswordToggle(
 // =====================================
 
 async function init() {
-
   try {
-
     const { user } = await api("/api/auth/me");
 
     if (!user) {
-      window.location.href = "/";
+      window.location.replace("/");
       return;
     }
 
     if (user.role !== "admin") {
-      window.location.href = "/dashboard.html";
+      window.location.replace("/dashboard.html");
       return;
     }
 
-    // document.getElementById("adminName").textContent =
-    //   user.name || "Admin";
-
+    // Admin profile is intentionally removed from sidebar.
     await loadUsers();
 
   } catch (error) {
-
     console.error("Admin initialization failed:", error);
-
   }
+}
 
+
+// =====================================
+// HTML ESCAPE
+// =====================================
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, char => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;"
+  })[char]);
 }
 
 
@@ -151,20 +146,16 @@ async function init() {
 // =====================================
 
 async function loadUsers() {
-
   const tbody = document.getElementById("usersTable");
 
   try {
-
     const { users } = await api("/api/admin/users");
 
     document.getElementById("userCount").textContent =
       users.length;
 
     tbody.innerHTML = users.length
-
       ? users.map(user => `
-
         <tr>
 
           <td>
@@ -178,7 +169,7 @@ async function loadUsers() {
           <td>
             <span
               class="password-protected"
-              title="Password is securely hashed and cannot be retrieved."
+              title="Password is securely hashed."
             >
               🔒 Protected
             </span>
@@ -191,10 +182,20 @@ async function loadUsers() {
           </td>
 
           <td>
-            ${new Date(user.createdAt).toLocaleDateString()}
+            ${user.createdAt
+              ? new Date(user.createdAt).toLocaleDateString()
+              : "—"}
           </td>
 
           <td>
+
+            <button
+              class="action"
+              data-reset-password="${escapeHtml(user.id)}"
+              ${user.active ? "" : "disabled"}
+            >
+              Reset Password
+            </button>
 
             <button
               class="action"
@@ -214,7 +215,6 @@ async function loadUsers() {
           </td>
 
         </tr>
-
       `).join("")
 
       : `
@@ -226,7 +226,6 @@ async function loadUsers() {
       `;
 
   } catch (error) {
-
     tbody.innerHTML = `
       <tr>
         <td colspan="6" class="empty">
@@ -234,28 +233,7 @@ async function loadUsers() {
         </td>
       </tr>
     `;
-
   }
-
-}
-
-
-// =====================================
-// HTML ESCAPE
-// =====================================
-
-function escapeHtml(value) {
-
-  return String(value).replace(/[&<>"']/g, char => ({
-
-    "&": "&amp;",
-    "<": "&lt;",
-    ">": "&gt;",
-    '"': "&quot;",
-    "'": "&#39;"
-
-  })[char]);
-
 }
 
 
@@ -266,12 +244,9 @@ function escapeHtml(value) {
 const inviteForm = document.getElementById("inviteForm");
 
 inviteForm.addEventListener("submit", async event => {
-
   event.preventDefault();
 
   const message = document.getElementById("inviteMessage");
-
-  const passwordInput = document.getElementById("invitePassword");
 
   const submitButton = inviteForm.querySelector(
     'button[type="submit"]'
@@ -282,83 +257,56 @@ inviteForm.addEventListener("submit", async event => {
   );
 
   message.style.color = "#17865d";
-
-  message.textContent =
-    "Creating account and Drive folder…";
-
+  message.textContent = "Creating account and Drive folder…";
 
   try {
-
     submitButton.disabled = true;
     submitButton.style.opacity = "0.6";
 
-    // Current bcrypt implementation supports up to 72 UTF-8 bytes.
-    const passwordBytes = new TextEncoder().encode(data.password).length;
+    const passwordBytes =
+      new TextEncoder().encode(data.password).length;
 
     if (passwordBytes > 72) {
-
       throw new Error(
-        "Password is too long for the current bcrypt configuration. Use up to 72 UTF-8 bytes."
+        "Password is too long for bcrypt. Use up to 72 UTF-8 bytes."
       );
-
     }
 
-
-    // Send create account request
     const result = await api("/api/admin/users", {
-
       method: "POST",
-
       body: JSON.stringify(data)
-
     });
 
-
-    // Show newly created credentials in current page memory
-    const credentials = document.getElementById("createdCredentials");
+    const credentials =
+      document.getElementById("createdCredentials");
 
     document.getElementById("createdEmail").textContent =
       data.email;
 
-    const createdPassword = document.getElementById("createdPassword");
+    const createdPassword =
+      document.getElementById("createdPassword");
 
     createdPassword.type = "password";
     createdPassword.value = data.password;
 
     credentials.hidden = false;
 
-
-    // Reset form
     inviteForm.reset();
 
-    // Reset invite password eye
-    const invitePassword = document.getElementById("invitePassword");
-
-    invitePassword.type = "password";
-
-
     message.style.color = "#17865d";
-
     message.textContent =
       result.message || "Account created successfully.";
 
-
-    // Refresh people list
     await loadUsers();
 
   } catch (error) {
-
     message.style.color = "#bd4a4a";
-
     message.textContent = error.message;
 
   } finally {
-
     submitButton.disabled = false;
     submitButton.style.opacity = "1";
-
   }
-
 });
 
 
@@ -367,12 +315,14 @@ inviteForm.addEventListener("submit", async event => {
 // =====================================
 
 document.getElementById("hideCredentials").addEventListener("click", () => {
+  const credentials =
+    document.getElementById("createdCredentials");
 
-  const credentials = document.getElementById("createdCredentials");
+  const password =
+    document.getElementById("createdPassword");
 
-  const password = document.getElementById("createdPassword");
-
-  const email = document.getElementById("createdEmail");
+  const email =
+    document.getElementById("createdEmail");
 
   password.value = "";
   password.type = "password";
@@ -380,72 +330,143 @@ document.getElementById("hideCredentials").addEventListener("click", () => {
   email.textContent = "";
 
   credentials.hidden = true;
-
 });
 
 
 // =====================================
-// ENABLE / DISABLE / DELETE USERS
+// RESET EMPLOYEE PASSWORD
 // =====================================
 
-document.getElementById("usersTable").addEventListener("click", async event => {
+async function resetEmployeePassword(userId) {
+  const newPassword = window.prompt(
+    "Enter a new temporary password (minimum 10 characters):"
+  );
 
-  const toggleButton = event.target.closest("[data-toggle]");
+  // Cancel pressed
+  if (newPassword === null) return;
 
-  const deleteButton = event.target.closest("[data-delete]");
+  if (newPassword.length < 10) {
+    alert("Password must be at least 10 characters.");
+    return;
+  }
+
+  const passwordBytes =
+    new TextEncoder().encode(newPassword).length;
+
+  if (passwordBytes > 72) {
+    alert("Password cannot exceed 72 UTF-8 bytes.");
+    return;
+  }
+
+  const confirmPassword = window.prompt(
+    "Confirm the new temporary password:"
+  );
+
+  if (confirmPassword === null) return;
+
+  if (newPassword !== confirmPassword) {
+    alert("Passwords do not match.");
+    return;
+  }
+
+  const confirmed = window.confirm(
+    "Update this employee's password? Their next login will require a password change."
+  );
+
+  if (!confirmed) return;
 
   try {
-
-    if (toggleButton) {
-
-      await api(
-        `/api/admin/users/${encodeURIComponent(toggleButton.dataset.toggle)}/status`,
-
-        {
-          method: "PATCH",
-
-          body: JSON.stringify({
-
-            active: toggleButton.dataset.active !== "true"
-
-          })
-        }
-
-      );
-
-    }
-
-
-    if (deleteButton) {
-
-      const confirmed = confirm(
-        "Delete this account from the portal? Existing Drive files are not deleted."
-      );
-
-      if (!confirmed) {
-        return;
+    await api(
+      `/api/admin/users/${encodeURIComponent(userId)}/password`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({
+          newPassword
+        })
       }
+    );
 
-      await api(
-        `/api/admin/users/${encodeURIComponent(deleteButton.dataset.delete)}`,
-
-        {
-          method: "DELETE"
-        }
-
-      );
-
-    }
+    alert(
+      "Password updated successfully.\n\nShare the new temporary password securely with the employee. They will be asked to change it at their next login."
+    );
 
     await loadUsers();
 
   } catch (error) {
-
     alert(error.message);
+  }
+}
+
+
+// =====================================
+// ENABLE / DISABLE / DELETE / RESET
+// =====================================
+
+document.getElementById("usersTable").addEventListener(
+  "click",
+  async event => {
+
+    const resetButton = event.target.closest(
+      "[data-reset-password]"
+    );
+
+    const toggleButton = event.target.closest(
+      "[data-toggle]"
+    );
+
+    const deleteButton = event.target.closest(
+      "[data-delete]"
+    );
+
+    try {
+
+      // RESET PASSWORD
+      if (resetButton) {
+        await resetEmployeePassword(
+          resetButton.dataset.resetPassword
+        );
+        return;
+      }
+
+      // ENABLE / DISABLE
+      if (toggleButton) {
+        await api(
+          `/api/admin/users/${encodeURIComponent(toggleButton.dataset.toggle)}/status`,
+          {
+            method: "PATCH",
+
+            body: JSON.stringify({
+              active: toggleButton.dataset.active !== "true"
+            })
+          }
+        );
+      }
+
+      // DELETE USER
+      if (deleteButton) {
+
+        const confirmed = confirm(
+          "Delete this account from the portal? Existing Google Drive files are not deleted."
+        );
+
+        if (!confirmed) return;
+
+        await api(
+          `/api/admin/users/${encodeURIComponent(deleteButton.dataset.delete)}`,
+          {
+            method: "DELETE"
+          }
+        );
+      }
+
+      await loadUsers();
+
+    } catch (error) {
+      alert(error.message);
+    }
 
   }
-
-});
+);
 
 
 // =====================================
@@ -462,22 +483,31 @@ document.getElementById("refreshUsers").addEventListener(
 // LOGOUT
 // =====================================
 
-document.getElementById("logoutBtn").addEventListener("click", async () => {
+document.getElementById("logoutBtn").addEventListener(
+  "click",
+  async () => {
 
-  try {
+    const button = document.getElementById("logoutBtn");
 
-    await fetch("/api/auth/logout", {
-      method: "POST"
-    });
+    button.disabled = true;
+    button.textContent = "Logging out...";
 
-  } finally {
+    try {
+      await fetch("/api/auth/logout", {
+        method: "POST",
+        credentials: "same-origin"
+      });
 
-    window.location.href = "/";
+    } finally {
+      window.location.replace("/");
+    }
 
   }
+);
 
-});
 
-
+// =====================================
 // START ADMIN PANEL
+// =====================================
+
 init();

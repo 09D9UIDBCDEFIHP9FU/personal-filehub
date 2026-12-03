@@ -1064,7 +1064,94 @@ app.post(
     }
   }
 );
+// =====================================
+// ADMIN - RESET EMPLOYEE PASSWORD
+// =====================================
 
+app.patch(
+  "/api/admin/users/:id/password",
+  requireAdmin,
+  async (req, res) => {
+    try {
+      const newPassword = String(
+        req.body.newPassword || ""
+      );
+
+      // Password validation
+      if (newPassword.length < 10) {
+        return res.status(400).json({
+          error: "Password must be at least 10 characters."
+        });
+      }
+
+      if (Buffer.byteLength(newPassword, "utf8") > 72) {
+        return res.status(400).json({
+          error: "Password cannot exceed 72 UTF-8 bytes."
+        });
+      }
+
+      // Find employee
+      const user = await findUserById(req.params.id);
+
+      if (!user || user.role !== "user") {
+        return res.status(404).json({
+          error: "Employee not found."
+        });
+      }
+
+      if (!user.active) {
+        return res.status(400).json({
+          error: "This employee account is disabled."
+        });
+      }
+
+      // Hash new password
+      const newPasswordHash = bcrypt.hashSync(
+        newPassword,
+        12
+      );
+
+      // D = password_hash
+      // I = password_change_pending
+      await sheets.spreadsheets.values.batchUpdate({
+        spreadsheetId: SPREADSHEET_ID,
+
+        requestBody: {
+          valueInputOption: "RAW",
+
+          data: [
+            {
+              range: `Users!D${user.rowNumber}`,
+              values: [[newPasswordHash]]
+            },
+            {
+              range: `Users!I${user.rowNumber}`,
+              values: [["1"]]
+            }
+          ]
+        }
+      });
+
+      // Clear cached user data
+      invalidateSheetCache("Users");
+
+      return res.json({
+        ok: true,
+        message: "Employee password updated successfully. They must change it on their next login."
+      });
+
+    } catch (error) {
+      console.error(
+        "Admin password reset failed:",
+        error
+      );
+
+      return res.status(500).json({
+        error: "Could not update employee password."
+      });
+    }
+  }
+);
 // =====================================
 // ADMIN - ENABLE / DISABLE USER
 // =====================================
