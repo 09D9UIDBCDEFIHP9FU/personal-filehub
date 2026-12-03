@@ -1,116 +1,42 @@
 require("dotenv").config();
 
 const express = require("express");
-const session = require("express-session");
-const SQLiteStore = require("connect-sqlite3")(session);
-const Database = require("better-sqlite3");
 const bcrypt = require("bcryptjs");
 const helmet = require("helmet");
 const rateLimit = require("express-rate-limit");
 const multer = require("multer");
 const path = require("path");
 const fs = require("fs");
-const { google } = require("googleapis");
 const crypto = require("crypto");
+const { google } = require("googleapis");
 
 const app = express();
-
 app.set("trust proxy", 1);
 
 const PORT = Number(process.env.PORT || 3000);
-const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
+const SPREADSHEET_ID = process.env.GOOGLE_SHEETS_SPREADSHEET_ID;
+const SERVICE_ACCOUNT_FILE = process.env.GOOGLE_APPLICATION_CREDENTIALS ||
+  (process.env.NODE_ENV === "production"
+    ? "/etc/secrets/google-service-account.json"
+    : path.join(__dirname, "google-service-account.json"));
+const SESSION_SECRET = process.env.SESSION_SECRET || "";
+const COOKIE_NAME = "filehub_auth";
+const SESSION_TTL_SECONDS = 8 * 60 * 60;
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
-
-const db = new Database(path.join(DATA_DIR, "filehub.sqlite"));
-
-db.pragma("journal_mode = WAL");
-
-db.exec(`
-CREATE TABLE IF NOT EXISTS users (
- id INTEGER PRIMARY KEY AUTOINCREMENT,
- name TEXT NOT NULL,
- email TEXT NOT NULL UNIQUE COLLATE NOCASE,
- password_hash TEXT NOT NULL,
- role TEXT NOT NULL DEFAULT 'user',
- active INTEGER NOT NULL DEFAULT 1,
- drive_folder_id TEXT,
- created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE TABLE IF NOT EXISTS files (
- id INTEGER PRIMARY KEY AUTOINCREMENT,
- user_id INTEGER NOT NULL,
- name TEXT NOT NULL,
- mime_type TEXT,
- size INTEGER NOT NULL,
- drive_file_id TEXT NOT NULL,
- created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
- FOREIGN KEY(user_id) REFERENCES users(id)
-);
-`);
-
-// =====================================
-// INITIAL ADMIN ACCOUNT
-// =====================================
-
-const adminEmail = (process.env.ADMIN_EMAIL || "").trim().toLowerCase();
-const adminPassword = process.env.ADMIN_PASSWORD || "";
-
-if (adminEmail && adminPassword) {
-  const existing = db.prepare(
-    "SELECT id FROM users WHERE email = ?"
-  ).get(adminEmail);
-
-  if (!existing) {
-    db.prepare(
-      "INSERT INTO users (name,email,password_hash,role) VALUES (?,?,?,?)"
-    ).run(
-      process.env.ADMIN_NAME || "Admin",
-      adminEmail,
-      bcrypt.hashSync(adminPassword, 12),
-      "admin"
-    );
-
-    console.log("Initial admin account created:", adminEmail);
-  }
+if (!SPREADSHEET_ID) {
+  throw new Error("Missing GOOGLE_SHEETS_SPREADSHEET_ID environment variable.");
+}
+if (!fs.existsSync(SERVICE_ACCOUNT_FILE)) {
+  throw new Error(`Google service account JSON file not found at: ${SERVICE_ACCOUNT_FILE}`);
+}
+if (SESSION_SECRET.length < 32) {
+  throw new Error("Set SESSION_SECRET to a random secret of at least 32 characters in Render and local .env.");
 }
 
-// =====================================
-// MIDDLEWARE
-// =====================================
-
 app.use(helmet({ contentSecurityPolicy: false }));
-
 app.use(express.json({ limit: "1mb" }));
-
 app.use(express.urlencoded({ extended: false }));
-
-app.use(session({
-  store: new SQLiteStore({
-    db: "sessions.sqlite",
-    dir: DATA_DIR
-  }),
-
-  secret: process.env.SESSION_SECRET ||
-    "development-only-change-this-secret",
-
-  resave: false,
-  saveUninitialized: false,
-
-  cookie: {
-    httpOnly: true,
-    sameSite: "lax",
-    secure: process.env.NODE_ENV === "production",
-    maxAge: 8 * 60 * 60 * 1000
-  }
-}));
-
 app.use(express.static(path.join(__dirname, "public")));
-
-// =====================================
-// RATE LIMITING AND UPLOAD
-// =====================================
 
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -119,78 +45,334 @@ const loginLimiter = rateLimit({
   legacyHeaders: false
 });
 
-const uploadLimitMb = Math.max(
-  1,
-  Number(process.env.MAX_FILE_SIZE_MB || 500)
-);
-
+const uploadLimitMb = Math.max(1, Number(process.env.MAX_FILE_SIZE_MB || 500));
 const upload = multer({
   storage: multer.memoryStorage(),
-
-  limits: {
-    fileSize: uploadLimitMb * 1024 * 1024
-  },
-
+  limits: { fileSize: uploadLimitMb * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
-
-    const allowed = /^(video\/|image\/|application\/pdf|application\/msword|application\/vnd\.openxmlformats-officedocument\.|text\/plain)/i
-      .test(file.mimetype);
-
-    cb(
-      allowed ? null : new Error("This file type is not allowed."),
-      allowed
-    );
+    const allowed = /^(video\/|image\/|application\/pdf|application\/msword|application\/vnd\.openxmlformats-officedocument\.|text\/plain)/i.test(file.mimetype);
+    cb(allowed ? null : new Error("This file type is not allowed."), allowed);
   }
 });
 
-// =====================================
-// AUTHENTICATION MIDDLEWARE
-// =====================================
+// Google Sheets database
+const sheetsAuth = new google.auth.GoogleAuth({
+  keyFile: SERVICE_ACCOUNT_FILE,
+  scopes: ["https://www.googleapis.com/auth/spreadsheets"]
+});
 
-function requireAuth(req, res, next) {
+const sheets = google.sheets({ version: "v4", auth: sheetsAuth });
+const SHEETS_CACHE_TTL_MS = 3000;
+const sheetCache = new Map();
 
-  if (!req.session.user) {
-    return res.status(401).json({
-      error: "Please log in."
-    });
-  }
-
-  next();
+function parseBoolean(value) {
+  return value === true || value === 1 ||
+    String(value).toLowerCase() === "true" ||
+    String(value) === "1";
 }
 
-function requireAdmin(req, res, next) {
-
-  if (!req.session.user || req.session.user.role !== "admin") {
-    return res.status(403).json({
-      error: "Admin access required."
-    });
-  }
-
-  next();
-}
-
-// =====================================
-// SAFE USER RESPONSE
-// =====================================
-
-function safeUser(row) {
-
+function makeUser(row, rowNumber) {
   return {
-    id: row.id,
-    name: row.name,
-    email: row.email,
-    role: row.role,
-    active: !!row.active,
-    createdAt: row.created_at
+    id: String(row[0] || ""),
+    name: String(row[1] || ""),
+    email: String(row[2] || "").toLowerCase(),
+    password_hash: String(row[3] || ""),
+    role: String(row[4] || "user"),
+    active: parseBoolean(row[5]),
+    drive_folder_id: String(row[6] || ""),
+    created_at: String(row[7] || ""),
+    password_change_pending: parseBoolean(row[8]),
+    rowNumber
   };
 }
 
-// =====================================
-// GOOGLE DRIVE CLIENT
-// =====================================
+function safeUser(user) {
+  return {
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    role: user.role,
+    active: !!user.active,
+    createdAt: user.created_at
+  };
+}
 
+function makeFile(row, rowNumber) {
+  return {
+    id: String(row[0] || ""),
+    user_id: String(row[1] || ""),
+    name: String(row[2] || ""),
+    mime_type: String(row[3] || "application/octet-stream"),
+    size: Number(row[4] || 0),
+    drive_file_id: String(row[5] || ""),
+    created_at: String(row[6] || ""),
+    rowNumber
+  };
+}
+
+async function readRows(tab, columns) {
+  const cacheKey = `${tab}:${columns}`;
+  const now = Date.now();
+  const cached = sheetCache.get(cacheKey);
+
+  if (cached && cached.expiresAt > now && cached.rows) {
+    return cached.rows;
+  }
+
+  if (cached && cached.pending) {
+    return cached.pending;
+  }
+
+  const pending = sheets.spreadsheets.values.get({
+    spreadsheetId: SPREADSHEET_ID,
+    range: `${tab}!A2:${columns}`,
+    valueRenderOption: "UNFORMATTED_VALUE"
+  }).then(response => {
+    const rows = (response.data.values || [])
+      .map((row, index) => ({ row, rowNumber: index + 2 }))
+      .filter(item =>
+        item.row.some(value => String(value ?? "").trim() !== "")
+      );
+
+    sheetCache.set(cacheKey, {
+      rows,
+      expiresAt: Date.now() + SHEETS_CACHE_TTL_MS
+    });
+
+    return rows;
+  }).catch(error => {
+    sheetCache.delete(cacheKey);
+    throw error;
+  });
+
+  sheetCache.set(cacheKey, {
+    pending,
+    expiresAt: 0
+  });
+
+  return pending;
+}
+
+function invalidateSheetCache(tab) {
+  for (const key of sheetCache.keys()) {
+    if (key.startsWith(`${tab}:`)) {
+      sheetCache.delete(key);
+    }
+  }
+}
+
+async function appendRow(tab, values) {
+  await sheets.spreadsheets.values.append({
+    spreadsheetId: SPREADSHEET_ID,
+    range: `${tab}!A:${tab === "Users" ? "I" : "G"}`,
+    valueInputOption: "RAW",
+    insertDataOption: "INSERT_ROWS",
+    requestBody: {
+      values: [values]
+    }
+  });
+
+  invalidateSheetCache(tab);
+}
+
+async function updateCell(tab, cell, value) {
+  await sheets.spreadsheets.values.update({
+    spreadsheetId: SPREADSHEET_ID,
+    range: `${tab}!${cell}`,
+    valueInputOption: "RAW",
+    requestBody: {
+      values: [[value]]
+    }
+  });
+
+  invalidateSheetCache(tab);
+}
+
+async function clearRanges(ranges) {
+  if (!ranges.length) return;
+
+  await sheets.spreadsheets.values.batchClear({
+    spreadsheetId: SPREADSHEET_ID,
+    requestBody: { ranges }
+  });
+
+  for (const range of ranges) {
+    const tab = range.split("!")[0];
+    invalidateSheetCache(tab);
+  }
+}
+
+async function getUsers() {
+  const rows = await readRows("Users", "I");
+  return rows.map(item => makeUser(item.row, item.rowNumber));
+}
+
+async function getFiles() {
+  const rows = await readRows("Files", "G");
+  return rows.map(item => makeFile(item.row, item.rowNumber));
+}
+
+async function findUserByEmail(email) {
+  const normalized = String(email || "").trim().toLowerCase();
+  const users = await getUsers();
+
+  return users.find(user => user.email === normalized) || null;
+}
+
+async function findUserById(id) {
+  const users = await getUsers();
+
+  return users.find(user => user.id === String(id)) || null;
+}
+
+// Signed cookie session; no local session database.
+function signSession(payload) {
+  const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
+
+  const signature = crypto
+    .createHmac("sha256", SESSION_SECRET)
+    .update(body)
+    .digest("base64url");
+
+  return `${body}.${signature}`;
+}
+
+function verifySession(token) {
+  if (!token || typeof token !== "string") {
+    return null;
+  }
+
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+
+  const [body, suppliedSignature] = parts;
+
+  const expectedSignature = crypto
+    .createHmac("sha256", SESSION_SECRET)
+    .update(body)
+    .digest();
+
+  let actualSignature;
+
+  try {
+    actualSignature = Buffer.from(suppliedSignature, "base64url");
+  } catch {
+    return null;
+  }
+
+  if (
+    actualSignature.length !== expectedSignature.length ||
+    !crypto.timingSafeEqual(actualSignature, expectedSignature)
+  ) {
+    return null;
+  }
+
+  try {
+    const payload = JSON.parse(
+      Buffer.from(body, "base64url").toString("utf8")
+    );
+
+    if (
+      !payload.uid ||
+      !payload.exp ||
+      payload.exp < Math.floor(Date.now() / 1000)
+    ) {
+      return null;
+    }
+
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+function readCookie(req, name) {
+  const header = req.headers.cookie || "";
+
+  for (const part of header.split(";")) {
+    const index = part.indexOf("=");
+
+    if (index < 0) continue;
+
+    if (part.slice(0, index).trim() === name) {
+      return decodeURIComponent(part.slice(index + 1).trim());
+    }
+  }
+
+  return "";
+}
+
+function setAuthCookie(res, user) {
+  const token = signSession({
+    uid: user.id,
+    exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS
+  });
+
+  const secure = process.env.NODE_ENV === "production"
+    ? "; Secure"
+    : "";
+
+  res.setHeader(
+    "Set-Cookie",
+    `${COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_TTL_SECONDS}${secure}`
+  );
+}
+
+function clearAuthCookie(res) {
+  const secure = process.env.NODE_ENV === "production"
+    ? "; Secure"
+    : "";
+
+  res.setHeader(
+    "Set-Cookie",
+    `${COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secure}`
+  );
+}
+
+async function requireAuth(req, res, next) {
+  try {
+    const payload = verifySession(readCookie(req, COOKIE_NAME));
+
+    if (!payload) {
+      return res.status(401).json({ error: "Please log in." });
+    }
+
+    const user = await findUserById(payload.uid);
+
+    if (!user || !user.active) {
+      clearAuthCookie(res);
+
+      return res.status(401).json({
+        error: "Your account is unavailable. Please contact admin."
+      });
+    }
+
+    req.currentUser = user;
+    next();
+
+  } catch (error) {
+    console.error("Authentication lookup failed:", error);
+
+    res.status(503).json({
+      error: "Authentication service temporarily unavailable."
+    });
+  }
+}
+
+async function requireAdmin(req, res, next) {
+  await requireAuth(req, res, () => {
+    if (req.currentUser.role !== "admin") {
+      return res.status(403).json({
+        error: "Admin access required."
+      });
+    }
+
+    next();
+  });
+}
+
+// Google Drive OAuth client
 function driveClient() {
-
   const {
     GOOGLE_CLIENT_ID,
     GOOGLE_CLIENT_SECRET,
@@ -204,7 +386,7 @@ function driveClient() {
     !GOOGLE_REFRESH_TOKEN
   ) {
     throw new Error(
-      "Google Drive is not configured. Add OAuth credentials and refresh token to .env."
+      "Google Drive is not configured. Add OAuth credentials and refresh token to Render Environment."
     );
   }
 
@@ -224,34 +406,25 @@ function driveClient() {
   });
 }
 
-// =====================================
-// CREATE GOOGLE DRIVE FOLDER
-// Folder name = User's Full Name
-// =====================================
-
+// Create a Google Drive folder using user's full name
 async function createDriveFolder(name) {
-
   const drive = driveClient();
 
-  const safeFolderName = String(name || "")
+  const safeName = String(name || "")
     .trim()
     .replace(/[\\/]/g, "_");
 
-  if (!safeFolderName) {
-    throw new Error(
-      "A valid user name is required to create the Drive folder."
-    );
+  if (!safeName) {
+    throw new Error("A valid user name is required to create the Drive folder.");
   }
 
   const metadata = {
-    name: safeFolderName,
+    name: safeName,
     mimeType: "application/vnd.google-apps.folder"
   };
 
   if (process.env.GOOGLE_DRIVE_ROOT_FOLDER_ID) {
-    metadata.parents = [
-      process.env.GOOGLE_DRIVE_ROOT_FOLDER_ID
-    ];
+    metadata.parents = [process.env.GOOGLE_DRIVE_ROOT_FOLDER_ID];
   }
 
   const result = await drive.files.create({
@@ -262,145 +435,277 @@ async function createDriveFolder(name) {
   return result.data.id;
 }
 
-// =====================================
-// UPLOAD FILE TO GOOGLE DRIVE
-// =====================================
-
 async function uploadToDrive(file, folderId) {
-
   const drive = driveClient();
-
   const { Readable } = require("stream");
 
   const result = await drive.files.create({
-
     requestBody: {
-      name: path.basename(file.originalname)
-        .replace(/[\\/]/g, "_"),
-
+      name: path.basename(file.originalname).replace(/[\\/]/g, "_"),
       parents: [folderId]
     },
-
     media: {
       mimeType: file.mimetype,
       body: Readable.from(file.buffer)
     },
-
     fields: "id,name,mimeType,size,webViewLink"
-
   });
 
   return result.data;
 }
 
-// =====================================
-// HEALTH CHECK
-// =====================================
-
-app.get("/api/health", (_req, res) => {
-
-  res.json({
-    ok: true,
-
-    driveConfigured: !!(
-      process.env.GOOGLE_CLIENT_ID &&
-      process.env.GOOGLE_REFRESH_TOKEN
-    )
-  });
-
-});
-
-// =====================================
-// LOGIN
-// =====================================
-
-app.post("/api/auth/login", loginLimiter, (req, res) => {
-
-  const email = String(req.body.email || "")
+// Create initial admin if it does not exist
+async function ensureInitialAdmin() {
+  const adminEmail = String(process.env.ADMIN_EMAIL || "")
     .trim()
     .toLowerCase();
 
-  const password = String(req.body.password || "");
+  const adminPassword = process.env.ADMIN_PASSWORD || "";
 
-  const user = db.prepare(
-    "SELECT * FROM users WHERE email = ?"
-  ).get(email);
-
-  if (
-    !user ||
-    !user.active ||
-    !bcrypt.compareSync(password, user.password_hash)
-  ) {
-    return res.status(401).json({
-      error: "Invalid email or password, or account disabled."
-    });
+  if (!adminEmail || !adminPassword) {
+    console.warn(
+      "ADMIN_EMAIL or ADMIN_PASSWORD is not configured; no initial admin was created."
+    );
+    return;
   }
 
-  req.session.regenerate(err => {
+  const existing = await findUserByEmail(adminEmail);
 
-    if (err) {
-      return res.status(500).json({
-        error: "Could not start session."
+  if (existing) {
+    console.log(
+      "Initial admin already exists in Google Sheets:",
+      adminEmail
+    );
+    return;
+  }
+
+  const admin = [
+    crypto.randomUUID(),
+    process.env.ADMIN_NAME || "Admin",
+    adminEmail,
+    bcrypt.hashSync(adminPassword, 12),
+    "admin",
+    "1",
+    "",
+    new Date().toISOString(),
+    "0"
+  ];
+
+  await appendRow("Users", admin);
+
+  console.log(
+    "Initial admin account created in Google Sheets:",
+    adminEmail
+  );
+}
+
+// =====================================
+// HEALTH CHECK
+// =====================================
+app.get("/api/health", async (_req, res) => {
+  try {
+    await sheets.spreadsheets.values.get({
+      spreadsheetId: SPREADSHEET_ID,
+      range: "Users!A1:I1"
+    });
+
+    res.json({
+      ok: true,
+      database: "google-sheets",
+      driveConfigured: !!(
+        process.env.GOOGLE_CLIENT_ID &&
+        process.env.GOOGLE_REFRESH_TOKEN
+      )
+    });
+
+  } catch (error) {
+    console.error("Health check failed:", error.message);
+
+    res.status(503).json({
+      ok: false,
+      database: "unavailable"
+    });
+  }
+});
+
+// =====================================
+// AUTH - LOGIN
+// =====================================
+app.post("/api/auth/login", loginLimiter, async (req, res) => {
+  try {
+    const email = String(req.body.email || "")
+      .trim()
+      .toLowerCase();
+
+    const password = String(req.body.password || "");
+
+    const user = await findUserByEmail(email);
+
+    if (
+      !user ||
+      !user.active ||
+      !bcrypt.compareSync(password, user.password_hash)
+    ) {
+      return res.status(401).json({
+        error: "Invalid email or password, or account disabled."
       });
     }
 
-    req.session.user = safeUser(user);
+    setAuthCookie(res, user);
 
     res.json({
-      user: req.session.user
+      user: safeUser(user),
+      passwordChangePending: !!user.password_change_pending
     });
 
-  });
+  } catch (error) {
+    console.error("Login failed:", error);
 
+    res.status(503).json({
+      error: "Login service temporarily unavailable."
+    });
+  }
 });
 
 // =====================================
-// LOGOUT
+// AUTH - CHANGE PASSWORD
 // =====================================
+app.post("/api/auth/change-password", requireAuth, async (req, res) => {
+  try {
+    const newPassword = String(req.body.newPassword || "");
+    const confirmPassword = String(req.body.confirmPassword || "");
 
-app.post("/api/auth/logout", (req, res) => {
+    if (newPassword.length < 10) {
+      return res.status(400).json({
+        error: "New password must be at least 10 characters."
+      });
+    }
 
-  req.session.destroy(() => {
-    res.json({ ok: true });
-  });
+    if (Buffer.byteLength(newPassword, "utf8") > 72) {
+      return res.status(400).json({
+        error: "New password is too long for the current bcrypt configuration (maximum 72 UTF-8 bytes)."
+      });
+    }
 
+    if (newPassword !== confirmPassword) {
+      return res.status(400).json({
+        error: "New password and confirmation do not match."
+      });
+    }
+
+    if (
+      bcrypt.compareSync(
+        newPassword,
+        req.currentUser.password_hash
+      )
+    ) {
+      return res.status(400).json({
+        error: "Choose a password different from your current password."
+      });
+    }
+
+    const newHash = bcrypt.hashSync(newPassword, 12);
+
+    // D = password_hash, I = password_change_pending
+    await sheets.spreadsheets.values.batchUpdate({
+      spreadsheetId: SPREADSHEET_ID,
+      requestBody: {
+        valueInputOption: "RAW",
+        data: [
+          {
+            range: `Users!D${req.currentUser.rowNumber}`,
+            values: [[newHash]]
+          },
+          {
+            range: `Users!I${req.currentUser.rowNumber}`,
+            values: [["0"]]
+          }
+        ]
+      }
+    });
+
+    invalidateSheetCache("Users");
+
+    res.json({
+      ok: true,
+      message: "Password changed successfully. Use your new password next time."
+    });
+
+  } catch (error) {
+    console.error("Change password failed:", error);
+
+    res.status(500).json({
+      error: "Could not change password. Please try again."
+    });
+  }
 });
 
 // =====================================
-// CURRENT USER
+// AUTH - LOGOUT
 // =====================================
-
-app.get("/api/auth/me", (req, res) => {
-
-  res.json({
-    user: req.session.user || null
-  });
-
+app.post("/api/auth/logout", (_req, res) => {
+  clearAuthCookie(res);
+  res.json({ ok: true });
 });
 
 // =====================================
-// ADMIN - GET ALL USERS
+// AUTH - CURRENT USER
 // =====================================
+app.get("/api/auth/me", async (req, res) => {
+  try {
+    const payload = verifySession(readCookie(req, COOKIE_NAME));
 
-app.get("/api/admin/users", requireAdmin, (_req, res) => {
+    if (!payload) {
+      return res.json({ user: null });
+    }
 
-  const rows = db.prepare(
-    "SELECT id,name,email,role,active,created_at FROM users WHERE role='user' ORDER BY created_at DESC"
-  ).all();
+    const user = await findUserById(payload.uid);
 
-  res.json({
-    users: rows.map(safeUser)
-  });
+    if (!user || !user.active) {
+      clearAuthCookie(res);
+      return res.json({ user: null });
+    }
 
+    res.json({
+      user: safeUser(user)
+    });
+
+  } catch (error) {
+    console.error("Current-user lookup failed:", error);
+
+    res.status(503).json({
+      error: "Authentication service temporarily unavailable."
+    });
+  }
+});
+
+// =====================================
+// ADMIN - LIST USERS
+// =====================================
+app.get("/api/admin/users", requireAdmin, async (_req, res) => {
+  try {
+    const users = (await getUsers())
+      .filter(user => user.role === "user")
+      .sort((a, b) =>
+        String(b.created_at).localeCompare(String(a.created_at))
+      )
+      .map(safeUser);
+
+    res.json({ users });
+
+  } catch (error) {
+    console.error("List users failed:", error);
+
+    res.status(503).json({
+      error: "Could not load users from Google Sheets."
+    });
+  }
 });
 
 // =====================================
 // ADMIN - CREATE USER
-// DRIVE FOLDER USES USER NAME
 // =====================================
-
 app.post("/api/admin/users", requireAdmin, async (req, res) => {
-
   const name = String(req.body.name || "").trim();
 
   const email = String(req.body.email || "")
@@ -409,166 +714,177 @@ app.post("/api/admin/users", requireAdmin, async (req, res) => {
 
   const password = String(req.body.password || "");
 
-  // Validate name and email
-  if (
-    !name ||
-    !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
-  ) {
+  if (!name || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     return res.status(400).json({
       error: "Enter a valid name and email."
     });
   }
 
-  // Minimum password length
   if (password.length < 10) {
     return res.status(400).json({
       error: "Temporary password must be at least 10 characters."
     });
   }
 
-  // Bcrypt byte limit
   if (Buffer.byteLength(password, "utf8") > 72) {
     return res.status(400).json({
       error: "Password is too long for the current bcrypt configuration (maximum 72 UTF-8 bytes)."
     });
   }
 
-  // Check existing email
-  if (
-    db.prepare("SELECT id FROM users WHERE email=?").get(email)
-  ) {
-    return res.status(409).json({
-      error: "This email already has an account."
-    });
-  }
-
   try {
+    const existing = await findUserByEmail(email);
 
-    // IMPORTANT:
-    // Google Drive folder name will be the user's FULL NAME.
-    // Previously this was createDriveFolder(email).
+    if (existing) {
+      return res.status(409).json({
+        error: "This email already has an account."
+      });
+    }
+
     const folderId = await createDriveFolder(name);
 
-    // Save user to SQLite
-    const info = db.prepare(`
-      INSERT INTO users
-      (name,email,password_hash,role,drive_folder_id)
-      VALUES (?,?,?,?,?)
-    `).run(
+    const newUser = [
+      crypto.randomUUID(),
       name,
       email,
       bcrypt.hashSync(password, 12),
       "user",
-      folderId
-    );
+      "1",
+      folderId,
+      new Date().toISOString(),
+      "1"
+    ];
 
-    const createdUser = db.prepare(`
-      SELECT id,name,email,role,active,created_at
-      FROM users
-      WHERE id=?
-    `).get(info.lastInsertRowid);
+    await appendRow("Users", newUser);
 
     res.status(201).json({
-
-      user: safeUser(createdUser),
-
-      message:
-        "User created and Google Drive folder created using the user's name."
-
+      user: {
+        id: newUser[0],
+        name,
+        email,
+        role: "user",
+        active: true,
+        createdAt: newUser[7]
+      },
+      message: "User created and Google Drive folder prepared."
     });
 
   } catch (error) {
-
-    console.error("User creation / Drive folder error:", error);
+    console.error("Create user failed:", error);
 
     res.status(500).json({
-      error:
-        "Could not create user or Drive folder. Check Google Drive setup. " +
-        error.message
+      error: "Could not create user or Drive folder. " + error.message
     });
-
   }
-
 });
 
 // =====================================
 // ADMIN - ENABLE / DISABLE USER
 // =====================================
+app.patch("/api/admin/users/:id/status", requireAdmin, async (req, res) => {
+  try {
+    const user = await findUserById(req.params.id);
 
-app.patch("/api/admin/users/:id/status", requireAdmin, (req, res) => {
+    if (!user || user.role !== "user") {
+      return res.status(404).json({
+        error: "User not found."
+      });
+    }
 
-  const active = req.body.active ? 1 : 0;
+    await updateCell(
+      "Users",
+      `F${user.rowNumber}`,
+      req.body.active ? "1" : "0"
+    );
 
-  const result = db.prepare(
-    "UPDATE users SET active=? WHERE id=? AND role='user'"
-  ).run(
-    active,
-    Number(req.params.id)
-  );
+    res.json({ ok: true });
 
-  if (!result.changes) {
-    return res.status(404).json({
-      error: "User not found."
+  } catch (error) {
+    console.error("Update user status failed:", error);
+
+    res.status(500).json({
+      error: "Could not update user status."
     });
   }
-
-  res.json({ ok: true });
-
 });
 
 // =====================================
 // ADMIN - DELETE USER
 // =====================================
+app.delete("/api/admin/users/:id", requireAdmin, async (req, res) => {
+  try {
+    const user = await findUserById(req.params.id);
 
-app.delete("/api/admin/users/:id", requireAdmin, (req, res) => {
+    if (!user || user.role !== "user") {
+      return res.status(404).json({
+        error: "User not found."
+      });
+    }
 
-  const id = Number(req.params.id);
+    const files = await getFiles();
 
-  db.prepare(
-    "DELETE FROM files WHERE user_id=?"
-  ).run(id);
+    const ranges = [
+      `Users!A${user.rowNumber}:I${user.rowNumber}`
+    ];
 
-  const result = db.prepare(
-    "DELETE FROM users WHERE id=? AND role='user'"
-  ).run(id);
+    for (const file of files) {
+      if (file.user_id === user.id) {
+        ranges.push(
+          `Files!A${file.rowNumber}:G${file.rowNumber}`
+        );
+      }
+    }
 
-  if (!result.changes) {
-    return res.status(404).json({
-      error: "User not found."
+    await clearRanges(ranges);
+
+    res.json({ ok: true });
+
+  } catch (error) {
+    console.error("Delete user failed:", error);
+
+    res.status(500).json({
+      error: "Could not delete user records."
     });
   }
-
-  res.json({ ok: true });
-
 });
 
 // =====================================
-// USER - GET FILES
+// USER - LIST FILES
 // =====================================
+app.get("/api/files", requireAuth, async (req, res) => {
+  try {
+    const files = (await getFiles())
+      .filter(file => file.user_id === req.currentUser.id)
+      .sort((a, b) =>
+        String(b.created_at).localeCompare(String(a.created_at))
+      )
+      .map(file => ({
+        id: file.id,
+        name: file.name,
+        mime_type: file.mime_type,
+        size: file.size,
+        created_at: file.created_at
+      }));
 
-app.get("/api/files", requireAuth, (req, res) => {
+    res.json({ files });
 
-  const rows = db.prepare(
-    "SELECT id,name,mime_type,size,created_at FROM files WHERE user_id=? ORDER BY created_at DESC"
-  ).all(req.session.user.id);
+  } catch (error) {
+    console.error("List files failed:", error);
 
-  res.json({
-    files: rows
-  });
-
+    res.status(503).json({
+      error: "Could not load files from Google Sheets."
+    });
+  }
 });
 
 // =====================================
-// USER - UPLOAD FILE
+// USER - UPLOAD FILE TO GOOGLE DRIVE
 // =====================================
-
 app.post("/api/files/upload", requireAuth, (req, res) => {
-
-  upload.single("file")(req, res, async err => {
-
-    if (err) {
+  upload.single("file")(req, res, async error => {
+    if (error) {
       return res.status(400).json({
-        error: err.message
+        error: error.message
       });
     }
 
@@ -579,12 +895,9 @@ app.post("/api/files/upload", requireAuth, (req, res) => {
     }
 
     try {
+      const user = await findUserById(req.currentUser.id);
 
-      const user = db.prepare(
-        "SELECT drive_folder_id FROM users WHERE id=? AND active=1"
-      ).get(req.session.user.id);
-
-      if (!user || !user.drive_folder_id) {
+      if (!user || !user.active || !user.drive_folder_id) {
         return res.status(500).json({
           error: "Your Drive folder is not configured. Ask admin."
         });
@@ -595,70 +908,62 @@ app.post("/api/files/upload", requireAuth, (req, res) => {
         user.drive_folder_id
       );
 
-      db.prepare(`
-        INSERT INTO files
-        (user_id,name,mime_type,size,drive_file_id)
-        VALUES (?,?,?,?,?)
-      `).run(
-        req.session.user.id,
+      const fileId = crypto.randomUUID();
+      const createdAt = new Date().toISOString();
+
+      await appendRow("Files", [
+        fileId,
+        user.id,
         file.name,
         file.mimeType,
-        Number(file.size || req.file.size),
-        file.id
-      );
+        String(Number(file.size || req.file.size)),
+        file.id,
+        createdAt
+      ]);
 
       res.status(201).json({
-
         ok: true,
-
         file: {
+          id: fileId,
           name: file.name,
           size: Number(file.size || req.file.size),
           mimeType: file.mimeType
         }
-
       });
 
-    } catch (error) {
-
-      console.error(error);
+    } catch (uploadError) {
+      console.error("Upload failed:", uploadError);
 
       res.status(500).json({
-        error: "Upload failed. " + error.message
+        error: "Upload failed. " + uploadError.message
       });
-
     }
-
   });
-
 });
 
 // =====================================
-// USER - DOWNLOAD FILE
+// USER - DOWNLOAD OWN FILE
 // =====================================
-
 app.get("/api/files/:id/download", requireAuth, async (req, res) => {
-
-  const row = db.prepare(
-    "SELECT * FROM files WHERE id=? AND user_id=?"
-  ).get(
-    Number(req.params.id),
-    req.session.user.id
-  );
-
-  if (!row) {
-    return res.status(404).json({
-      error: "File not found."
-    });
-  }
-
   try {
+    const files = await getFiles();
+
+    const file = files.find(item =>
+      item.id === req.params.id &&
+      item.user_id === req.currentUser.id
+    );
+
+    if (!file) {
+      return res.status(404).json({
+        error: "File not found."
+      });
+    }
 
     const drive = driveClient();
 
     const response = await drive.files.get(
       {
-        fileId: row.drive_file_id,
+        fileId: file.drive_file_id,
         alt: "media"
       },
       {
@@ -668,34 +973,29 @@ app.get("/api/files/:id/download", requireAuth, async (req, res) => {
 
     res.setHeader(
       "Content-Disposition",
-      `attachment; filename*=UTF-8''${encodeURIComponent(row.name)}`
+      `attachment; filename*=UTF-8''${encodeURIComponent(file.name)}`
     );
 
     res.setHeader(
       "Content-Type",
-      row.mime_type || "application/octet-stream"
+      file.mime_type || "application/octet-stream"
     );
 
     response.data.pipe(res);
 
   } catch (error) {
-
-    console.error(error);
+    console.error("Download failed:", error);
 
     res.status(500).json({
       error: "Could not download file from Drive."
     });
-
   }
-
 });
 
 // =====================================
-// GOOGLE OAUTH
+// GOOGLE DRIVE OAUTH
 // =====================================
-
 app.get("/auth/google", requireAdmin, (_req, res) => {
-
   const oauth = new google.auth.OAuth2(
     process.env.GOOGLE_CLIENT_ID,
     process.env.GOOGLE_CLIENT_SECRET,
@@ -703,29 +1003,18 @@ app.get("/auth/google", requireAdmin, (_req, res) => {
   );
 
   const url = oauth.generateAuthUrl({
-
     access_type: "offline",
-
     prompt: "consent",
-
     scope: [
       "https://www.googleapis.com/auth/drive"
     ]
-
   });
 
   res.redirect(url);
-
 });
 
-// =====================================
-// GOOGLE OAUTH CALLBACK
-// =====================================
-
 app.get("/auth/google/callback", requireAdmin, async (req, res) => {
-
   try {
-
     const oauth = new google.auth.OAuth2(
       process.env.GOOGLE_CLIENT_ID,
       process.env.GOOGLE_CLIENT_SECRET,
@@ -734,47 +1023,65 @@ app.get("/auth/google/callback", requireAdmin, async (req, res) => {
 
     const { tokens } = await oauth.getToken(req.query.code);
 
-    console.log(
-      "Add this refresh token to .env (keep it secret):",
-      tokens.refresh_token
-    );
+    if (tokens.refresh_token) {
+      console.log(
+        "Google OAuth returned a refresh token. Configure it securely as GOOGLE_REFRESH_TOKEN; do not share it."
+      );
+    }
 
     res.send(
-      "Google Drive connected. Copy the refresh token from your server terminal into .env as GOOGLE_REFRESH_TOKEN, then restart the server. You can close this tab."
+      "Google Drive OAuth completed. Configure any newly issued refresh token securely in Render Environment, then redeploy."
     );
 
   } catch (error) {
-
     res.status(500).send(
       "Google OAuth failed: " + error.message
     );
-
   }
-
 });
 
 // =====================================
 // GLOBAL ERROR HANDLER
 // =====================================
-
 app.use((error, _req, res, _next) => {
-
   console.error(error);
 
   res.status(500).json({
     error: "Unexpected server error."
   });
-
 });
 
 // =====================================
 // START SERVER
 // =====================================
+async function start() {
+  try {
+    await sheets.spreadsheets.values.get({
+      spreadsheetId: SPREADSHEET_ID,
+      range: "Users!A1:H1"
+    });
 
-app.listen(PORT, () => {
+    await sheets.spreadsheets.values.get({
+      spreadsheetId: SPREADSHEET_ID,
+      range: "Files!A1:G1"
+    });
 
-  console.log(
-    `FileHub running at http://localhost:${PORT}`
-  );
+    await ensureInitialAdmin();
 
-});
+    app.listen(PORT, () => {
+      console.log(
+        `FileHub running at http://localhost:${PORT} (Google Sheets database)`
+      );
+    });
+
+  } catch (error) {
+    console.error(
+      "FileHub startup failed. Check Google Sheets tabs, sharing, service-account secret file and environment variables.",
+      error
+    );
+
+    process.exit(1);
+  }
+}
+
+start();

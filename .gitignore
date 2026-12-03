@@ -3,3 +3,8 @@ node_modules/
 data/*.sqlite*
 uploads/
 .DS_Store
+
+# Google credentials - never upload to GitHub
+google-service-account.json
+*service-account*.json
+client_secret*.json

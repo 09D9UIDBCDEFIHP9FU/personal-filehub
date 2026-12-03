@@ -979,7 +979,6 @@ tbody tr:hover {
     pointer-events: none;
 }
 
-
 /* =====================================
    CREATED CREDENTIALS CARD
 ===================================== */
@@ -1051,7 +1050,6 @@ tbody tr:hover {
     margin-top: 12px;
 }
 
-
 /* =====================================
    PASSWORD PROTECTED STATUS
 ===================================== */
@@ -1066,4 +1064,130 @@ tbody tr:hover {
     border-radius: 6px;
     font-size: 10px;
     font-weight: 700;
+}
+
+/* =====================================
+   OPTIONAL FIRST-LOGIN PASSWORD PROMPT
+===================================== */
+
+.password-modal[hidden] {
+    display: none !important;
+}
+
+.password-modal {
+    position: fixed;
+    inset: 0;
+    z-index: 10000;
+    display: grid;
+    place-items: center;
+    padding: 20px;
+    background: rgba(15, 23, 42, 0.58);
+    backdrop-filter: blur(5px);
+}
+
+.password-modal-card {
+    width: min(100%, 460px);
+    max-height: calc(100vh - 40px);
+    overflow-y: auto;
+    padding: 30px;
+    border: 1px solid #bfdbfe;
+    border-radius: 18px;
+    background: #ffffff;
+    box-shadow: 0 24px 70px rgba(15, 23, 42, 0.25);
+}
+
+.password-modal-card h2 {
+    margin: 8px 0 10px;
+    color: #1e3a8a;
+    font-size: 21px;
+}
+
+.password-modal-card label {
+    color: #1e40af;
+    margin-top: 16px;
+}
+
+.password-modal-card .modal-description {
+    margin-bottom: 20px;
+}
+
+.modal-icon {
+    width: 46px;
+    height: 46px;
+    display: grid;
+    place-items: center;
+    margin-bottom: 18px;
+    border-radius: 14px;
+    background: #eff6ff;
+    font-size: 23px;
+}
+
+.modal-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 20px;
+}
+
+.modal-actions .btn {
+    flex: 1 1 150px;
+    min-height: 44px;
+}
+
+.password-modal-card .password-field {
+    position: relative;
+    display: block;
+    width: 100%;
+}
+
+.password-modal-card .password-field input {
+    width: 100%;
+    padding-right: 50px;
+}
+
+.password-modal-card .password-toggle {
+    position: absolute;
+    top: 50%;
+    right: 9px;
+    transform: translateY(-50%);
+    width: 32px;
+    height: 32px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    margin: 0;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: #64748b;
+    cursor: pointer;
+}
+
+.password-modal-card .password-toggle:hover {
+    background: #eff6ff;
+    color: #2563eb;
+}
+
+.password-modal-card .password-toggle svg {
+    width: 20px;
+    height: 20px;
+    pointer-events: none;
+}
+
+.password-change-success {
+    color: #17865d;
+    font-size: 12px;
+    margin-top: 12px;
+    min-height: 16px;
+}
+
+@media (max-width: 520px) {
+    .password-modal-card {
+        padding: 24px 20px;
+    }
+
+    .password-modal-card h2 {
+        font-size: 19px;
+    }
 }

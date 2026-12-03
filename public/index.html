@@ -3,9 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-
   <title>FileHub — Taqbit QLP</title>
-
   <link rel="stylesheet" href="/css/style.css">
 </head>
 
@@ -25,7 +23,6 @@
 
     <form id="loginForm">
 
-      <!-- EMAIL -->
       <label for="email">
         Email address
 
@@ -39,12 +36,10 @@
         >
       </label>
 
-      <!-- PASSWORD -->
       <label for="password">
         Password
 
         <span class="password-field">
-
           <input
             id="password"
             name="password"
@@ -54,7 +49,6 @@
             required
           >
 
-          <!-- PASSWORD PREVIEW BUTTON -->
           <button
             class="password-toggle"
             id="togglePassword"
@@ -63,8 +57,6 @@
             title="Show password"
             aria-pressed="false"
           >
-
-            <!-- EYE ICON -->
             <svg
               id="eyeIcon"
               xmlns="http://www.w3.org/2000/svg"
@@ -77,23 +69,16 @@
               aria-hidden="true"
             >
               <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"></path>
-
               <circle cx="12" cy="12" r="3"></circle>
-
             </svg>
-
           </button>
-
         </span>
       </label>
 
-      <!-- SIGN IN BUTTON -->
       <button class="btn primary full" type="submit">
-        Sign in
-        <span aria-hidden="true">→</span>
+        Sign in <span aria-hidden="true">→</span>
       </button>
 
-      <!-- ERROR MESSAGE -->
       <p
         id="loginError"
         class="error"
@@ -108,6 +93,194 @@
     </div>
 
   </main>
+
+
+  <!-- TEMPORARY PASSWORD CHANGE MODAL -->
+
+  <div
+    id="passwordChangeModal"
+    class="password-modal"
+    hidden
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="passwordModalTitle"
+  >
+
+    <section class="password-modal-card">
+
+      <!-- FIRST STEP: ASK USER -->
+
+      <div id="passwordPromptStep">
+
+        <div class="modal-icon">🔐</div>
+
+        <p class="eyebrow">ACCOUNT SECURITY</p>
+
+        <h2 id="passwordModalTitle">
+          Would you like to change your password?
+        </h2>
+
+        <p class="muted modal-description">
+          Your account was created with a temporary password.
+          You can set your own password now, or continue with
+          the current password and decide next time.
+        </p>
+
+        <div class="modal-actions">
+
+          <button
+            type="button"
+            class="btn primary"
+            id="startPasswordChange"
+          >
+            Yes, change password
+          </button>
+
+          <button
+            type="button"
+            class="btn light"
+            id="skipPasswordChange"
+          >
+            Not now
+          </button>
+
+        </div>
+
+      </div>
+
+
+      <!-- SECOND STEP: NEW PASSWORD FORM -->
+
+      <form id="passwordChangeForm" hidden>
+
+        <p class="eyebrow">NEW PASSWORD</p>
+
+        <h2>Set your password</h2>
+
+        <p class="muted modal-description">
+          Use at least 10 characters. Your new password will be
+          required next time you sign in.
+        </p>
+
+        <label for="newPassword">
+          New password
+
+          <span class="password-field">
+
+            <input
+              id="newPassword"
+              name="newPassword"
+              type="password"
+              minlength="10"
+              autocomplete="new-password"
+              required
+              placeholder="Enter new password"
+            >
+
+            <button
+              type="button"
+              class="password-toggle"
+              id="toggleNewPassword"
+              aria-label="Show password"
+              title="Show password"
+              aria-pressed="false"
+            >
+              <svg
+                id="newPasswordEyeIcon"
+                xmlns="http://www.w3.org/2000/svg"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"></path>
+                <circle cx="12" cy="12" r="3"></circle>
+              </svg>
+            </button>
+
+          </span>
+        </label>
+
+
+        <label for="confirmPassword">
+          Confirm new password
+
+          <span class="password-field">
+
+            <input
+              id="confirmPassword"
+              name="confirmPassword"
+              type="password"
+              minlength="10"
+              autocomplete="new-password"
+              required
+              placeholder="Re-enter new password"
+            >
+
+            <button
+              type="button"
+              class="password-toggle"
+              id="toggleConfirmPassword"
+              aria-label="Show password"
+              title="Show password"
+              aria-pressed="false"
+            >
+              <svg
+                id="confirmPasswordEyeIcon"
+                xmlns="http://www.w3.org/2000/svg"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"></path>
+                <circle cx="12" cy="12" r="3"></circle>
+              </svg>
+            </button>
+
+          </span>
+        </label>
+
+
+        <p
+          id="passwordChangeError"
+          class="error"
+          role="alert"
+          aria-live="polite"
+        ></p>
+
+        <div class="modal-actions">
+
+          <button
+            type="submit"
+            class="btn primary"
+            id="saveNewPassword"
+          >
+            Save new password
+          </button>
+
+          <button
+            type="button"
+            class="btn light"
+            id="backToPasswordPrompt"
+          >
+            Back
+          </button>
+
+        </div>
+
+      </form>
+
+    </section>
+
+  </div>
+
 
   <script src="/js/login.js" defer></script>
 
