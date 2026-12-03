@@ -132,8 +132,8 @@ async function init() {
       return;
     }
 
-    document.getElementById("adminName").textContent =
-      user.name || "Admin";
+    // document.getElementById("adminName").textContent =
+    //   user.name || "Admin";
 
     await loadUsers();
 

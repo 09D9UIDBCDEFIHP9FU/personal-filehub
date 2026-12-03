@@ -1386,3 +1386,43 @@ tbody tr:hover {
     }
 
 }
+/* ADMIN SIDEBAR - LOGOUT ONLY */
+
+.sidebar .logout-section {
+    margin-top: auto;
+    padding: 18px 5px;
+    border-top: 1px solid #e8ebf1;
+    display: flex;
+    width: 100%;
+}
+
+.sidebar .logout-btn {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 12px 16px;
+
+    background: #fff1f2;
+    color: #dc2626;
+    border: 1px solid #fecaca;
+    border-radius: 9px;
+
+    font-family: 'DM Sans', sans-serif;
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: all 0.2s ease;
+}
+
+.sidebar .logout-btn:hover {
+    background: #dc2626;
+    color: #ffffff;
+    border-color: #dc2626;
+}
+
+.sidebar .logout-btn:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
