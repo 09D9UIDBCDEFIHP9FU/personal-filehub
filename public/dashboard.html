@@ -1,9 +1,303 @@
+
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>My files — FileHub</title><link rel="stylesheet" href="/css/style.css"></head>
-<body><div class="app-shell">
-  <aside class="sidebar"><a class="brand" href="/dashboard.html"><span class="brand-mark small">F</span> FileHub</a><div class="side-label">MY SPACE</div><a class="nav active" href="/dashboard.html">▦ &nbsp; My files</a><div class="side-bottom"><div class="avatar" id="avatar">U</div><div><strong id="userName">User</strong><small id="userEmail">Personal account</small></div><button id="logoutBtn" class="icon-btn" title="Log out">↗</button></div></aside>
-  <main class="main"><header class="topbar"><div><p class="eyebrow">PERSONAL WORKSPACE</p><h1>My files</h1><p class="muted">Your uploads are stored in your private Google Drive folder.</p></div><span class="pill">● Your space</span></header>
-    <section class="upload-panel"><div class="upload-icon">↑</div><h2>Upload your files</h2><p class="muted">Videos, images, PDFs and documents. Maximum file size: configured by admin.</p><form id="uploadForm"><label class="file-picker"><input type="file" id="fileInput" required accept="video/*,image/*,.pdf,.doc,.docx,.txt"><span>Choose file</span><small id="fileName">No file selected</small></label><button class="btn primary" type="submit" id="uploadBtn">Upload to Drive <span>→</span></button></form><div class="progress-wrap" id="progressWrap" hidden><div class="progress"><span id="progressBar"></span></div><small id="progressText">Uploading…</small></div><p id="uploadMessage" class="notice" role="status"></p></section>
-    <section class="panel"><div class="panel-head"><div><h2>Recent uploads</h2><p class="muted">Files uploaded to your account.</p></div><button class="btn light" id="refreshFiles">↻ Refresh</button></div><div id="filesList" class="file-list"><p class="empty">Loading files…</p></div></section>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+
+  <title>My files — FileHub</title>
+
+  <link rel="stylesheet" href="/css/style.css">
+</head>
+
+<body>
+
+<div class="app-shell">
+
+  <!-- SIDEBAR -->
+  <aside class="sidebar">
+
+    <a class="brand" href="/dashboard.html">
+      <span class="brand-mark small">F</span>
+      FileHub
+    </a>
+
+    <div class="side-label">MY SPACE</div>
+
+    <a class="nav active" href="/dashboard.html">
+      ▦ &nbsp; My files
+    </a>
+
+    <!-- LOGOUT -->
+    <div class="side-bottom logout-section">
+
+      <button
+        id="logoutBtn"
+        class="logout-btn"
+        type="button"
+        title="Logout"
+      >
+        <span>↪</span>
+        <span>Logout</span>
+      </button>
+
+    </div>
+
+  </aside>
+
+
+  <!-- MAIN CONTENT -->
+  <main class="main">
+
+    <!-- HEADER -->
+    <header class="topbar">
+
+      <div>
+        <p class="eyebrow">PERSONAL WORKSPACE</p>
+
+        <h1>My files</h1>
+
+        <p class="muted">
+          Your uploads are stored in your private Google Drive folder.
+        </p>
+      </div>
+
+      <span class="pill">● Your space</span>
+
+    </header>
+
+
+    <!-- UPLOAD PANEL -->
+    <section class="upload-panel">
+
+      <div class="upload-icon">↑</div>
+
+      <h2>Upload your files</h2>
+
+      <p class="muted">
+        Videos, images, PDFs and documents.
+        Maximum file size: configured by admin.
+      </p>
+
+
+      <form id="uploadForm" class="file-upload-form">
+
+        <!-- SELECT FILE -->
+        <label class="file-picker">
+
+          <input
+            type="file"
+            id="fileInput"
+            required
+            accept="video/*,image/*,.pdf,.doc,.docx,.txt"
+          >
+
+          <span>Choose file</span>
+
+          <small id="fileName">No file selected</small>
+
+        </label>
+
+
+        <!-- FOLDER DESTINATION OPTIONS -->
+        <div
+          id="folderDestination"
+          class="folder-destination"
+          hidden
+        >
+
+          <div class="folder-destination-heading">
+
+            <div class="folder-destination-icon">📁</div>
+
+            <div>
+              <h3>Where should we save your file?</h3>
+
+              <p class="muted">
+                Choose an existing folder or create a new one.
+              </p>
+            </div>
+
+          </div>
+
+
+          <!-- RADIO OPTIONS -->
+          <div class="folder-mode-options">
+
+            <label class="folder-mode-option">
+
+              <input
+                type="radio"
+                name="folderMode"
+                value="existing"
+                checked
+              >
+
+              <span>Use existing folder</span>
+
+            </label>
+
+
+            <label class="folder-mode-option">
+
+              <input
+                type="radio"
+                name="folderMode"
+                value="new"
+              >
+
+              <span>Create new folder</span>
+
+            </label>
+
+          </div>
+
+
+          <!-- EXISTING FOLDER -->
+          <div
+            id="existingFolderWrap"
+            class="folder-field-wrap"
+          >
+
+            <label for="existingFolderSelect">
+              Select existing folder
+            </label>
+
+            <select id="existingFolderSelect">
+
+              <option value="">
+                Loading folders...
+              </option>
+
+            </select>
+
+            <small class="folder-help">
+              Your personal main folder and its subfolders are available here.
+            </small>
+
+          </div>
+
+
+          <!-- CREATE NEW FOLDER -->
+          <div
+            id="newFolderWrap"
+            class="folder-field-wrap"
+            hidden
+          >
+
+            <label for="newFolderName">
+              New folder name
+            </label>
+
+            <input
+              type="text"
+              id="newFolderName"
+              placeholder="e.g. Project Documents"
+              maxlength="80"
+              autocomplete="off"
+            >
+
+            <small class="folder-help">
+              A new folder will be created inside your personal Google Drive folder.
+            </small>
+
+          </div>
+
+
+          <p
+            id="folderMessage"
+            class="folder-message"
+            role="status"
+            aria-live="polite"
+          ></p>
+
+        </div>
+
+
+        <!-- UPLOAD BUTTON -->
+        <button
+          class="btn primary"
+          type="submit"
+          id="uploadBtn"
+        >
+          Upload to Drive <span>→</span>
+        </button>
+
+      </form>
+
+
+      <!-- UPLOAD PROGRESS -->
+      <div
+        class="progress-wrap"
+        id="progressWrap"
+        hidden
+      >
+
+        <div class="progress">
+          <span id="progressBar"></span>
+        </div>
+
+        <small id="progressText">
+          Uploading…
+        </small>
+
+      </div>
+
+
+      <!-- UPLOAD MESSAGE -->
+      <p
+        id="uploadMessage"
+        class="notice"
+        role="status"
+        aria-live="polite"
+      ></p>
+
+    </section>
+
+
+    <!-- RECENT FILES -->
+    <section class="panel">
+
+      <div class="panel-head">
+
+        <div>
+          <h2>Recent uploads</h2>
+
+          <p class="muted">
+            Files uploaded to your account.
+          </p>
+        </div>
+
+        <button
+          class="btn light"
+          id="refreshFiles"
+          type="button"
+        >
+          ↻ Refresh
+        </button>
+
+      </div>
+
+
+      <div
+        id="filesList"
+        class="file-list"
+      >
+
+        <p class="empty">Loading files…</p>
+
+      </div>
+
+    </section>
+
   </main>
-</div><script src="/js/dashboard.js"></script></body></html>
+
+</div>
+
+
+<script src="/js/dashboard.js" defer></script>
+
+</body>
+
+</html>

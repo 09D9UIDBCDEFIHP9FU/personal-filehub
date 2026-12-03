@@ -1191,3 +1191,198 @@ tbody tr:hover {
         font-size: 19px;
     }
 }
+
+/* =====================================
+   FILE UPLOAD FORM
+===================================== */
+
+.upload-panel form.file-upload-form {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    width: min(100%, 640px);
+    margin: 22px auto 0;
+    gap: 16px;
+}
+
+.file-upload-form .file-picker {
+    width: 100%;
+    min-width: 0;
+    justify-content: flex-start;
+}
+
+.file-upload-form .file-picker small {
+    text-align: left;
+}
+
+.file-upload-form > .btn {
+    width: 100%;
+}
+
+
+/* =====================================
+   FOLDER DESTINATION CARD
+===================================== */
+
+.folder-destination {
+    width: 100%;
+    padding: 20px;
+    text-align: left;
+
+    background: #f8faff;
+    border: 1px solid #dce7f7;
+    border-radius: 13px;
+}
+
+.folder-destination[hidden] {
+    display: none !important;
+}
+
+.folder-destination-heading {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 20px;
+}
+
+.folder-destination-heading h3 {
+    margin: 0 0 5px;
+    font-family: 'Manrope', sans-serif;
+    font-size: 15px;
+    color: #1e3158;
+}
+
+.folder-destination-icon {
+    width: 42px;
+    height: 42px;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    background: #eaf1ff;
+    border-radius: 11px;
+    font-size: 21px;
+}
+
+
+/* =====================================
+   FOLDER MODE OPTIONS
+===================================== */
+
+.folder-mode-options {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 20px;
+}
+
+.folder-mode-option {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    width: auto;
+    margin: 0;
+    padding: 11px 13px;
+
+    border: 1px solid #dce7f7;
+    border-radius: 9px;
+    background: #ffffff;
+
+    color: #44516a;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.folder-mode-option:has(input:checked) {
+    border-color: #315eea;
+    background: #edf3ff;
+    color: #2455c7;
+}
+
+.folder-mode-option input[type="radio"] {
+    width: 16px;
+    height: 16px;
+    margin: 0;
+    padding: 0;
+    accent-color: #315eea;
+    cursor: pointer;
+    flex-shrink: 0;
+}
+
+
+/* =====================================
+   FOLDER INPUT FIELDS
+===================================== */
+
+.folder-field-wrap[hidden] {
+    display: none !important;
+}
+
+.folder-field-wrap label {
+    display: block;
+    margin-bottom: 8px;
+    color: #344563;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+.folder-field-wrap select,
+.folder-field-wrap input {
+    width: 100%;
+    height: 44px;
+    padding: 0 13px;
+
+    border: 1px solid #dce4f1;
+    border-radius: 9px;
+    outline: none;
+
+    background: #ffffff;
+    color: #172033;
+
+    font: 13px 'DM Sans', sans-serif;
+}
+
+.folder-field-wrap select:focus,
+.folder-field-wrap input:focus {
+    border-color: #315eea;
+    box-shadow: 0 0 0 3px rgba(49, 94, 234, 0.10);
+}
+
+.folder-help {
+    display: block;
+    margin-top: 8px;
+    color: #7b879a;
+    font-size: 10px;
+    line-height: 1.5;
+}
+
+.folder-message {
+    margin-top: 10px;
+    color: #bd4a4a;
+    font-size: 11px;
+}
+
+
+/* =====================================
+   MOBILE RESPONSIVE
+===================================== */
+
+@media (max-width: 620px) {
+
+    .folder-destination {
+        padding: 15px;
+    }
+
+    .folder-mode-options {
+        flex-direction: column;
+    }
+
+    .folder-mode-option {
+        width: 100%;
+    }
+
+    .upload-panel form.file-upload-form {
+        width: 100%;
+    }
+
+}
