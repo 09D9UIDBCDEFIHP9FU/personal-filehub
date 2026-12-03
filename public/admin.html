@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Admin — FileHub</title><link rel="stylesheet" href="/css/style.css"></head>
+<body><div class="app-shell">
+  <aside class="sidebar"><a class="brand" href="/admin.html"><span class="brand-mark small">F</span> FileHub</a><div class="side-label">WORKSPACE</div><a class="nav active" href="/admin.html">▦ &nbsp; Overview</a><div class="side-bottom"><div class="avatar">A</div><div><strong id="adminName">Admin</strong><small>Administrator</small></div><button id="logoutBtn" class="icon-btn" title="Log out">↗</button></div></aside>
+  <main class="main"><header class="topbar"><div><p class="eyebrow">ADMINISTRATION</p><h1>Overview</h1></div><span class="pill">● Private portal</span></header>
+    <section class="stats"><article class="stat"><span>Total invited users</span><strong id="userCount">0</strong><small>Accounts in your workspace</small></article><article class="stat"><span>Access policy</span><strong>Invite only</strong><small>Public registration disabled</small></article><article class="stat"><span>Storage</span><strong>Google Drive</strong><small>Personal folder per email</small></article></section>
+    <section class="panel"><div class="panel-head"><div><h2>Invite a person</h2><p class="muted">Create a private account and their Drive folder.</p></div></div>
+      <form id="inviteForm" class="invite-grid"><label>Full name<input name="name" placeholder="e.g. Rahul Sharma" required></label><label>Email address<input name="email" type="email" placeholder="rahul@example.com" required></label><label>Temporary password<input name="password" type="password" minlength="10" placeholder="At least 10 characters" required></label><button class="btn primary" type="submit">＋ Create account</button></form><p id="inviteMessage" class="notice" role="status"></p>
+    </section>
+    <section class="panel"><div class="panel-head"><div><h2>People</h2><p class="muted">Manage invited accounts and access.</p></div><button class="btn light" id="refreshUsers">↻ Refresh</button></div><div class="table-wrap"><table><thead><tr><th>PERSON</th><th>EMAIL</th><th>STATUS</th><th>ADDED</th><th></th></tr></thead><tbody id="usersTable"><tr><td colspan="5" class="empty">Loading users…</td></tr></tbody></table></div></section>
+  </main>
+</div><script src="/js/admin.js"></script></body></html>
