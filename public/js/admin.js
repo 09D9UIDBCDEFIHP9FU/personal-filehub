@@ -1,40 +1,483 @@
-async function api(url, options={}) {
-  const res = await fetch(url, { ...options, headers: { "Content-Type":"application/json", ...(options.headers||{}) } });
-  const data = await res.json();
-  if (res.status === 401) location.href = "/";
-  if (!res.ok) throw new Error(data.error || "Request failed.");
+"use strict";
+
+
+// =====================================
+// API HELPER
+// =====================================
+
+async function api(url, options = {}) {
+
+  const res = await fetch(url, {
+
+    ...options,
+
+    headers: {
+      "Content-Type": "application/json",
+      ...(options.headers || {})
+    }
+
+  });
+
+  let data;
+
+  try {
+    data = await res.json();
+  } catch {
+    throw new Error("Invalid server response.");
+  }
+
+  if (res.status === 401) {
+    window.location.href = "/";
+    throw new Error("Session expired.");
+  }
+
+  if (!res.ok) {
+    throw new Error(data.error || "Request failed.");
+  }
+
   return data;
 }
+
+
+// =====================================
+// PASSWORD EYE ICON
+// =====================================
+
+function setupPasswordToggle(buttonId, inputId, iconId) {
+
+  const button = document.getElementById(buttonId);
+  const input = document.getElementById(inputId);
+  const icon = document.getElementById(iconId);
+
+  if (!button || !input || !icon) {
+    return;
+  }
+
+  button.addEventListener("click", () => {
+
+    const showPassword = input.type === "password";
+
+    input.type = showPassword ? "text" : "password";
+
+    button.setAttribute(
+      "aria-label",
+      showPassword ? "Hide password" : "Show password"
+    );
+
+    button.setAttribute(
+      "title",
+      showPassword ? "Hide password" : "Show password"
+    );
+
+    button.setAttribute(
+      "aria-pressed",
+      String(showPassword)
+    );
+
+    icon.innerHTML = showPassword
+
+      // EYE OFF
+      ? `
+        <path d="M3 3l18 18"></path>
+        <path d="M10.6 10.6a2 2 0 0 0 2.8 2.8"></path>
+        <path d="M9.9 5.1A10.9 10.9 0 0 1 12 5c5 0 9.3 3.1 11 7a11 11 0 0 1-3.2 4.1"></path>
+        <path d="M6.2 6.2A11.5 11.5 0 0 0 1 12c1.7 3.9 6 7 11 7 1.3 0 2.5-.2 3.6-.6"></path>
+      `
+
+      // EYE ON
+      : `
+        <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"></path>
+        <circle cx="12" cy="12" r="3"></circle>
+      `;
+
+  });
+
+}
+
+
+// =====================================
+// PASSWORD PREVIEW INITIALIZATION
+// =====================================
+
+setupPasswordToggle(
+  "toggleInvitePassword",
+  "invitePassword",
+  "inviteEyeIcon"
+);
+
+setupPasswordToggle(
+  "toggleCreatedPassword",
+  "createdPassword",
+  "createdEyeIcon"
+);
+
+
+// =====================================
+// INITIALIZE ADMIN
+// =====================================
+
 async function init() {
-  const {user} = await api("/api/auth/me");
-  if (!user) return location.href = "/";
-  if (user.role !== "admin") return location.href = "/dashboard.html";
-  document.getElementById("adminName").textContent = user.name;
-  loadUsers();
+
+  try {
+
+    const { user } = await api("/api/auth/me");
+
+    if (!user) {
+      window.location.href = "/";
+      return;
+    }
+
+    if (user.role !== "admin") {
+      window.location.href = "/dashboard.html";
+      return;
+    }
+
+    document.getElementById("adminName").textContent =
+      user.name || "Admin";
+
+    await loadUsers();
+
+  } catch (error) {
+
+    console.error("Admin initialization failed:", error);
+
+  }
+
 }
+
+
+// =====================================
+// LOAD USERS
+// =====================================
+
 async function loadUsers() {
+
   const tbody = document.getElementById("usersTable");
+
   try {
-    const {users} = await api("/api/admin/users");
-    document.getElementById("userCount").textContent = users.length;
-    tbody.innerHTML = users.length ? users.map(u => `<tr><td><strong>${escapeHtml(u.name)}</strong></td><td>${escapeHtml(u.email)}</td><td><span class="status ${u.active?'':'off'}">${u.active?'Active':'Disabled'}</span></td><td>${new Date(u.createdAt).toLocaleDateString()}</td><td><button class="action" data-toggle="${u.id}" data-active="${u.active}">${u.active?'Disable':'Enable'}</button><button class="action" data-delete="${u.id}">Delete</button></td></tr>`).join("") : `<tr><td colspan="5" class="empty">No invited users yet.</td></tr>`;
-  } catch(e) { tbody.innerHTML = `<tr><td colspan="5" class="empty">${escapeHtml(e.message)}</td></tr>`; }
+
+    const { users } = await api("/api/admin/users");
+
+    document.getElementById("userCount").textContent =
+      users.length;
+
+    tbody.innerHTML = users.length
+
+      ? users.map(user => `
+
+        <tr>
+
+          <td>
+            <strong>${escapeHtml(user.name)}</strong>
+          </td>
+
+          <td>
+            ${escapeHtml(user.email)}
+          </td>
+
+          <td>
+            <span
+              class="password-protected"
+              title="Password is securely hashed and cannot be retrieved."
+            >
+              🔒 Protected
+            </span>
+          </td>
+
+          <td>
+            <span class="status ${user.active ? "" : "off"}">
+              ${user.active ? "Active" : "Disabled"}
+            </span>
+          </td>
+
+          <td>
+            ${new Date(user.createdAt).toLocaleDateString()}
+          </td>
+
+          <td>
+
+            <button
+              class="action"
+              data-toggle="${escapeHtml(user.id)}"
+              data-active="${user.active}"
+            >
+              ${user.active ? "Disable" : "Enable"}
+            </button>
+
+            <button
+              class="action"
+              data-delete="${escapeHtml(user.id)}"
+            >
+              Delete
+            </button>
+
+          </td>
+
+        </tr>
+
+      `).join("")
+
+      : `
+        <tr>
+          <td colspan="6" class="empty">
+            No invited users yet.
+          </td>
+        </tr>
+      `;
+
+  } catch (error) {
+
+    tbody.innerHTML = `
+      <tr>
+        <td colspan="6" class="empty">
+          ${escapeHtml(error.message)}
+        </td>
+      </tr>
+    `;
+
+  }
+
 }
-function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
-document.getElementById("inviteForm").addEventListener("submit", async e => {
-  e.preventDefault(); const msg=document.getElementById("inviteMessage"); msg.textContent="Creating account and Drive folder…";
-  const data=Object.fromEntries(new FormData(e.target));
-  try { const result=await api("/api/admin/users",{method:"POST",body:JSON.stringify(data)}); msg.textContent=result.message+" Share the temporary password with the user securely."; e.target.reset(); loadUsers(); }
-  catch(err){msg.textContent=err.message;msg.style.color="#bd4a4a";}
-});
-document.getElementById("usersTable").addEventListener("click", async e => {
-  const t=e.target.closest("[data-toggle]"), d=e.target.closest("[data-delete]");
+
+
+// =====================================
+// HTML ESCAPE
+// =====================================
+
+function escapeHtml(value) {
+
+  return String(value).replace(/[&<>"']/g, char => ({
+
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;"
+
+  })[char]);
+
+}
+
+
+// =====================================
+// CREATE USER / INVITE FORM
+// =====================================
+
+const inviteForm = document.getElementById("inviteForm");
+
+inviteForm.addEventListener("submit", async event => {
+
+  event.preventDefault();
+
+  const message = document.getElementById("inviteMessage");
+
+  const passwordInput = document.getElementById("invitePassword");
+
+  const submitButton = inviteForm.querySelector(
+    'button[type="submit"]'
+  );
+
+  const data = Object.fromEntries(
+    new FormData(inviteForm).entries()
+  );
+
+  message.style.color = "#17865d";
+
+  message.textContent =
+    "Creating account and Drive folder…";
+
+
   try {
-    if(t){await api(`/api/admin/users/${t.dataset.toggle}/status`,{method:"PATCH",body:JSON.stringify({active:t.dataset.active!=="true"})});}
-    if(d && confirm("Delete this account from the portal? Existing Drive files are not deleted.")){await api(`/api/admin/users/${d.dataset.delete}`,{method:"DELETE"});}
-    loadUsers();
-  } catch(err){alert(err.message);}
+
+    submitButton.disabled = true;
+    submitButton.style.opacity = "0.6";
+
+    // Current bcrypt implementation supports up to 72 UTF-8 bytes.
+    const passwordBytes = new TextEncoder().encode(data.password).length;
+
+    if (passwordBytes > 72) {
+
+      throw new Error(
+        "Password is too long for the current bcrypt configuration. Use up to 72 UTF-8 bytes."
+      );
+
+    }
+
+
+    // Send create account request
+    const result = await api("/api/admin/users", {
+
+      method: "POST",
+
+      body: JSON.stringify(data)
+
+    });
+
+
+    // Show newly created credentials in current page memory
+    const credentials = document.getElementById("createdCredentials");
+
+    document.getElementById("createdEmail").textContent =
+      data.email;
+
+    const createdPassword = document.getElementById("createdPassword");
+
+    createdPassword.type = "password";
+    createdPassword.value = data.password;
+
+    credentials.hidden = false;
+
+
+    // Reset form
+    inviteForm.reset();
+
+    // Reset invite password eye
+    const invitePassword = document.getElementById("invitePassword");
+
+    invitePassword.type = "password";
+
+
+    message.style.color = "#17865d";
+
+    message.textContent =
+      result.message || "Account created successfully.";
+
+
+    // Refresh people list
+    await loadUsers();
+
+  } catch (error) {
+
+    message.style.color = "#bd4a4a";
+
+    message.textContent = error.message;
+
+  } finally {
+
+    submitButton.disabled = false;
+    submitButton.style.opacity = "1";
+
+  }
+
 });
-document.getElementById("refreshUsers").onclick=loadUsers;
-document.getElementById("logoutBtn").onclick=async()=>{await fetch("/api/auth/logout",{method:"POST"});location.href="/";};
+
+
+// =====================================
+// HIDE NEW ACCOUNT CREDENTIALS
+// =====================================
+
+document.getElementById("hideCredentials").addEventListener("click", () => {
+
+  const credentials = document.getElementById("createdCredentials");
+
+  const password = document.getElementById("createdPassword");
+
+  const email = document.getElementById("createdEmail");
+
+  password.value = "";
+  password.type = "password";
+
+  email.textContent = "";
+
+  credentials.hidden = true;
+
+});
+
+
+// =====================================
+// ENABLE / DISABLE / DELETE USERS
+// =====================================
+
+document.getElementById("usersTable").addEventListener("click", async event => {
+
+  const toggleButton = event.target.closest("[data-toggle]");
+
+  const deleteButton = event.target.closest("[data-delete]");
+
+  try {
+
+    if (toggleButton) {
+
+      await api(
+        `/api/admin/users/${encodeURIComponent(toggleButton.dataset.toggle)}/status`,
+
+        {
+          method: "PATCH",
+
+          body: JSON.stringify({
+
+            active: toggleButton.dataset.active !== "true"
+
+          })
+        }
+
+      );
+
+    }
+
+
+    if (deleteButton) {
+
+      const confirmed = confirm(
+        "Delete this account from the portal? Existing Drive files are not deleted."
+      );
+
+      if (!confirmed) {
+        return;
+      }
+
+      await api(
+        `/api/admin/users/${encodeURIComponent(deleteButton.dataset.delete)}`,
+
+        {
+          method: "DELETE"
+        }
+
+      );
+
+    }
+
+    await loadUsers();
+
+  } catch (error) {
+
+    alert(error.message);
+
+  }
+
+});
+
+
+// =====================================
+// REFRESH USERS
+// =====================================
+
+document.getElementById("refreshUsers").addEventListener(
+  "click",
+  loadUsers
+);
+
+
+// =====================================
+// LOGOUT
+// =====================================
+
+document.getElementById("logoutBtn").addEventListener("click", async () => {
+
+  try {
+
+    await fetch("/api/auth/logout", {
+      method: "POST"
+    });
+
+  } finally {
+
+    window.location.href = "/";
+
+  }
+
+});
+
+
+// START ADMIN PANEL
 init();
