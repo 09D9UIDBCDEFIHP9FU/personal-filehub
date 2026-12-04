@@ -7,4 +7,11 @@ uploads/
 # Google credentials - never upload to GitHub
 google-service-account.json
 *service-account*.json
-client_secret*.json
+client_secret*.json# FileHub private data - never push
+data/
+uploads/
+node_modules/
+.env
+.env.*
+!.env.example
+*.log

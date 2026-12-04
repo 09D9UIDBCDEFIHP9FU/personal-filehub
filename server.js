@@ -162,10 +162,37 @@ function safeUser(user) {
 }
 
 async function getUsers() {
+  if (isSheetsConnected()) {
+    const rows = await readSheetRows("Users", "A2:I");
+    return rows.map(row => ({
+      id: String(row[0] || ""),
+      name: String(row[1] || ""),
+      email: String(row[2] || "").trim().toLowerCase(),
+      password_hash: String(row[3] || ""),
+      role: String(row[4] || "user"),
+      active: parseBoolean(row[5]),
+      drive_folder_id: String(row[6] || ""),
+      created_at: String(row[7] || ""),
+      password_change_pending: parseBoolean(row[8])
+    }));
+  }
+  // Local JSON is used only for the initial admin bootstrap, until Sheets is connected.
   return readLocalDatabase().users;
 }
 
 async function getFiles() {
+  if (isSheetsConnected()) {
+    const rows = await readSheetRows("Files", "A2:G");
+    return rows.map(row => ({
+      id: String(row[0] || ""),
+      user_id: String(row[1] || ""),
+      name: String(row[2] || ""),
+      mime_type: String(row[3] || "application/octet-stream"),
+      size: Number(row[4] || 0),
+      drive_file_id: String(row[5] || ""),
+      created_at: String(row[6] || "")
+    }));
+  }
   return readLocalDatabase().files;
 }
 
@@ -179,6 +206,22 @@ async function findUserById(id) {
 }
 
 async function appendRow(tab, values) {
+  const allowedRanges = { Users: "A:I", Files: "A:G" };
+  if (!allowedRanges[tab]) throw new Error(`Unknown database tab: ${tab}`);
+
+  if (isSheetsConnected()) {
+    const sheets = await getSheetsApi();
+    const spreadsheetId = getSpreadsheetId();
+    await sheets.spreadsheets.values.append({
+      spreadsheetId,
+      range: `'${tab}'!${allowedRanges[tab]}`,
+      valueInputOption: "RAW",
+      insertDataOption: "INSERT_ROWS",
+      requestBody: { values: [values.map(value => value == null ? "" : value)] }
+    });
+    return;
+  }
+
   const db = readLocalDatabase();
   if (tab === "Users") {
     db.users.push({
@@ -188,20 +231,51 @@ async function appendRow(tab, values) {
       drive_folder_id: String(values[6] || ""), created_at: String(values[7] || ""),
       password_change_pending: parseBoolean(values[8])
     });
-  } else if (tab === "Files") {
+  } else {
     db.files.push({
       id: String(values[0] || ""), user_id: String(values[1] || ""),
       name: String(values[2] || ""), mime_type: String(values[3] || "application/octet-stream"),
       size: Number(values[4] || 0), drive_file_id: String(values[5] || ""),
       created_at: String(values[6] || "")
     });
-  } else {
-    throw new Error(`Unknown local database collection: ${tab}`);
   }
   writeLocalDatabase(db);
 }
 
 async function updateUser(id, updates) {
+  if (isSheetsConnected()) {
+    const sheets = await getSheetsApi();
+    const rows = await readSheetRows("Users", "A2:I");
+    const index = rows.findIndex(row => String(row[0] || "") === String(id));
+    if (index < 0) throw new Error("User not found in Google Sheets.");
+
+    const row = rows[index].slice(0, 9);
+    while (row.length < 9) row.push("");
+    const columns = {
+      id: 0, name: 1, email: 2, password_hash: 3, role: 4,
+      active: 5, drive_folder_id: 6, created_at: 7, password_change_pending: 8
+    };
+    for (const [key, value] of Object.entries(updates || {})) {
+      if (Object.prototype.hasOwnProperty.call(columns, key)) {
+        row[columns[key]] = (key === "active" || key === "password_change_pending")
+          ? (parseBoolean(value) ? "1" : "0")
+          : (value == null ? "" : value);
+      }
+    }
+    await sheets.spreadsheets.values.update({
+      spreadsheetId: getSpreadsheetId(),
+      range: `'Users'!A${index + 2}:I${index + 2}`,
+      valueInputOption: "RAW",
+      requestBody: { values: [row] }
+    });
+    return {
+      id: String(row[0]), name: String(row[1]), email: String(row[2]).toLowerCase(),
+      password_hash: String(row[3]), role: String(row[4]), active: parseBoolean(row[5]),
+      drive_folder_id: String(row[6]), created_at: String(row[7]),
+      password_change_pending: parseBoolean(row[8])
+    };
+  }
+
   const db = readLocalDatabase();
   const user = db.users.find(item => item.id === String(id));
   if (!user) throw new Error("User not found in local database.");
@@ -211,6 +285,44 @@ async function updateUser(id, updates) {
 }
 
 async function deleteUserAndFiles(id) {
+  if (isSheetsConnected()) {
+    const sheets = await getSheetsApi();
+    const [userRows, fileRows, metadata] = await Promise.all([
+      readSheetRows("Users", "A2:I"),
+      readSheetRows("Files", "A2:G"),
+      sheets.spreadsheets.get({
+        spreadsheetId: getSpreadsheetId(),
+        fields: "sheets.properties(sheetId,title)"
+      })
+    ]);
+    const sheetIds = Object.fromEntries(
+      (metadata.data.sheets || []).map(item => [item.properties.title, item.properties.sheetId])
+    );
+    const userIndexes = [];
+    const fileIndexes = [];
+    userRows.forEach((row, index) => {
+      if (String(row[0] || "") === String(id)) userIndexes.push(index + 1);
+    });
+    fileRows.forEach((row, index) => {
+      if (String(row[1] || "") === String(id)) fileIndexes.push(index + 1);
+    });
+    const requests = [];
+    for (const [tab, indexes] of [["Users", userIndexes], ["Files", fileIndexes]]) {
+      if (sheetIds[tab] == null) throw new Error(`Google Sheet tab '${tab}' was not found.`);
+      indexes.sort((a, b) => b - a).forEach(zeroBasedStart => {
+        requests.push({ deleteDimension: {
+          range: { sheetId: sheetIds[tab], dimension: "ROWS", startIndex: zeroBasedStart, endIndex: zeroBasedStart + 1 }
+        }});
+      });
+    }
+    if (requests.length) {
+      await sheets.spreadsheets.batchUpdate({
+        spreadsheetId: getSpreadsheetId(), requestBody: { requests }
+      });
+    }
+    return;
+  }
+
   const db = readLocalDatabase();
   db.users = db.users.filter(user => user.id !== String(id));
   db.files = db.files.filter(file => file.user_id !== String(id));
@@ -413,7 +525,25 @@ function createOAuthClient() {
 
   return new google.auth.OAuth2(clientId, clientSecret, redirectUri);
 }
+function createSheetsOAuthClient() {
+  const clientId = String(process.env.GOOGLE_CLIENT_ID || "").trim();
+  const clientSecret = String(process.env.GOOGLE_CLIENT_SECRET || "").trim();
+  const redirectUri = String(
+    process.env.GOOGLE_SHEETS_REDIRECT_URI || ""
+  ).trim();
 
+  if (!clientId || !clientSecret || !redirectUri) {
+    throw new Error(
+      "Set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and GOOGLE_SHEETS_REDIRECT_URI."
+    );
+  }
+
+  return new google.auth.OAuth2(
+    clientId,
+    clientSecret,
+    redirectUri
+  );
+}
 const CLIENT_DRIVE_STORE_DIR = path.join(__dirname, "data");
 const CLIENT_DRIVE_STORE_FILE = path.join(
   CLIENT_DRIVE_STORE_DIR,
@@ -712,13 +842,21 @@ async function ensureInitialAdmin() {
 
 app.get("/api/health", async (_req, res) => {
   try {
-    const db = readLocalDatabase();
+    const users = await getUsers();
+    const files = await getFiles();
     let driveConnected = false;
     try { driveConnected = !!(await getClientDriveConnection()); } catch { driveConnected = false; }
-    res.json({ ok: true, database: "local-json", users: db.users.length, files: db.files.length, driveConnected });
+    res.json({
+      ok: true,
+      database: isSheetsConnected() ? "google-sheets" : "local-json-bootstrap",
+      users: users.length,
+      files: files.length,
+      sheetsConnected: isSheetsConnected(),
+      driveConnected
+    });
   } catch (error) {
     console.error("Health check failed:", error.message);
-    res.status(503).json({ ok: false, database: "unavailable" });
+    res.status(503).json({ ok: false, database: "unavailable", error: error.message });
   }
 });
 
@@ -934,7 +1072,7 @@ app.get(
       );
 
       return res.status(503).json({
-        error: "Could not load users from local database."
+        error: "Could not load users from the configured database."
       });
     }
   }
@@ -1274,7 +1412,7 @@ app.get(
       );
 
       return res.status(503).json({
-        error: "Could not load files from local database."
+        error: "Could not load files from the configured database."
       });
     }
   }
@@ -1562,7 +1700,200 @@ app.get(
     }
   }
 );
+// =====================================
+// GOOGLE SHEETS OAUTH - SEPARATE CONNECTION
+// =====================================
 
+const SHEETS_TOKEN_FILE = path.join(
+  __dirname,
+  "data",
+  "client-sheets-connection.json"
+);
+
+function saveSheetsConnection(email, refreshToken) {
+  if (!refreshToken) {
+    throw new Error("Google did not provide a Sheets refresh token.");
+  }
+
+  fs.mkdirSync(LOCAL_DATA_DIR, { recursive: true });
+
+  const connection = {
+    email,
+    encryptedRefreshToken: encryptToken(refreshToken),
+    connectedAt: new Date().toISOString(),
+    status: "connected"
+  };
+
+  const tempFile = `${SHEETS_TOKEN_FILE}.tmp`;
+
+  fs.writeFileSync(tempFile, JSON.stringify(connection, null, 2), {
+    encoding: "utf8",
+    mode: 0o600
+  });
+
+  fs.renameSync(tempFile, SHEETS_TOKEN_FILE);
+}
+
+function isSheetsConnected() {
+  try {
+    const saved = JSON.parse(fs.readFileSync(SHEETS_TOKEN_FILE, "utf8"));
+    return saved.status === "connected" && !!saved.encryptedRefreshToken;
+  } catch {
+    return false;
+  }
+}
+
+function getSpreadsheetId() {
+  const id = String(process.env.GOOGLE_SHEETS_SPREADSHEET_ID || "").trim();
+  if (!id) throw new Error("GOOGLE_SHEETS_SPREADSHEET_ID is missing in .env.");
+  return id;
+}
+
+async function getSheetsApi() {
+  const saved = JSON.parse(fs.readFileSync(SHEETS_TOKEN_FILE, "utf8"));
+  if (saved.status !== "connected" || !saved.encryptedRefreshToken) {
+    throw new Error("Google Sheets is not connected. Admin must connect it first.");
+  }
+  const oauth = createSheetsOAuthClient();
+  oauth.setCredentials({ refresh_token: decryptToken(saved.encryptedRefreshToken) });
+  return google.sheets({ version: "v4", auth: oauth });
+}
+
+async function readSheetRows(tab, columnsRange) {
+  const sheets = await getSheetsApi();
+  const result = await sheets.spreadsheets.values.get({
+    spreadsheetId: getSpreadsheetId(),
+    range: `'${tab}'!${columnsRange}`,
+    valueRenderOption: "UNFORMATTED_VALUE"
+  });
+  return result.data.values || [];
+}
+
+// Start Sheets authorization
+app.get("/auth/google/sheets", requireAdmin, (req, res) => {
+  try {
+    const oauth = createSheetsOAuthClient();
+
+    const state = signSession({
+      uid: req.currentUser.id,
+      exp: Math.floor(Date.now() / 1000) + 10 * 60
+    });
+
+    const url = oauth.generateAuthUrl({
+      access_type: "offline",
+      prompt: "consent",
+      include_granted_scopes: true,
+      state,
+      scope: [
+        "openid",
+        "email",
+        "https://www.googleapis.com/auth/spreadsheets"
+      ]
+    });
+
+    res.redirect(url);
+  } catch (error) {
+    console.error("Sheets OAuth start failed:", error);
+    res.status(500).send("Could not start Google Sheets connection.");
+  }
+});
+
+// Sheets authorization callback
+app.get("/auth/google/sheets/callback", async (req, res) => {
+  try {
+    if (req.query.error) {
+      return res.status(400).send("Google Sheets connection was cancelled.");
+    }
+
+    const state = verifySession(String(req.query.state || ""));
+
+    if (!state || !state.uid || !req.query.code) {
+      return res.status(400).send("Invalid or expired Sheets OAuth request.");
+    }
+
+    const adminUser = await findUserById(state.uid);
+
+    if (!adminUser || adminUser.role !== "admin" || !adminUser.active) {
+      return res.status(403).send("Only an active admin can connect Google Sheets.");
+    }
+
+    const oauth = createSheetsOAuthClient();
+    const { tokens } = await oauth.getToken(String(req.query.code));
+
+    if (!tokens.refresh_token) {
+      throw new Error(
+        "No refresh token received. Revoke this app's access in your Google Account and reconnect."
+      );
+    }
+
+    oauth.setCredentials(tokens);
+
+    const oauth2 = google.oauth2({ version: "v2", auth: oauth });
+    const profile = await oauth2.userinfo.get();
+    const email = String(profile.data.email || "").trim().toLowerCase();
+
+    const spreadsheetId = String(
+      process.env.GOOGLE_SHEETS_SPREADSHEET_ID || ""
+    ).trim();
+
+    if (!spreadsheetId) {
+      throw new Error("GOOGLE_SHEETS_SPREADSHEET_ID is missing in .env.");
+    }
+
+    // Verify that this Google account can access the selected Sheet.
+    const sheets = google.sheets({ version: "v4", auth: oauth });
+
+    const result = await sheets.spreadsheets.get({
+      spreadsheetId,
+      fields: "spreadsheetId,properties.title,sheets.properties(sheetId,title)"
+    });
+
+    const tabNames = new Set((result.data.sheets || []).map(item => item.properties.title));
+    console.log("Google Sheet ID:", result.data.spreadsheetId);
+console.log("Google Sheet Title:", result.data.properties?.title);
+console.log("Google Sheet Tabs:", [...tabNames]);
+    if (!tabNames.has("Users") || !tabNames.has("Files")) {
+      throw new Error("Client Sheet must contain both tabs: Users and Files.");
+    }
+
+    const [usersHeaderResult, filesHeaderResult] = await Promise.all([
+      sheets.spreadsheets.values.get({ spreadsheetId, range: "'Users'!A1:I1" }),
+      sheets.spreadsheets.values.get({ spreadsheetId, range: "'Files'!A1:G1" })
+    ]);
+    const expectedUsersHeader = ["id", "name", "email", "password_hash", "role", "active", "drive_folder_id", "created_at", "password_change_pending"];
+    const expectedFilesHeader = ["id", "user_id", "name", "mime_type", "size", "drive_file_id", "created_at"];
+    const actualUsersHeader = (usersHeaderResult.data.values || [[]])[0] || [];
+    const actualFilesHeader = (filesHeaderResult.data.values || [[]])[0] || [];
+    if (expectedUsersHeader.some((value, index) => String(actualUsersHeader[index] || "").trim() !== value) ||
+        expectedFilesHeader.some((value, index) => String(actualFilesHeader[index] || "").trim() !== value)) {
+      throw new Error("Users or Files tab headers do not match the required FileHub columns. Check row 1 of both tabs.");
+    }
+
+    saveSheetsConnection(email, tokens.refresh_token);
+
+    // The new client Sheet starts empty. Copy only the configured bootstrap admin;
+    // old local employee/file records are deliberately not imported.
+    const sheetUsers = await getUsers();
+    const adminAlreadyPresent = sheetUsers.some(user => user.email === adminUser.email);
+    if (!adminAlreadyPresent) {
+      await appendRow("Users", [
+        adminUser.id, adminUser.name, adminUser.email, adminUser.password_hash,
+        adminUser.role, adminUser.active ? "1" : "0", adminUser.drive_folder_id || "",
+        adminUser.created_at || new Date().toISOString(),
+        adminUser.password_change_pending ? "1" : "0"
+      ]);
+    }
+
+    return res.send(
+      `Google Sheets connected successfully. Sheet: ${result.data.properties.title}. Account: ${email}. You can close this tab.`
+    );
+  } catch (error) {
+    console.error("Sheets OAuth callback failed:", error.message);
+    return res.status(500).send(
+      `Google Sheets connection failed: ${error.message}`
+    );
+  }
+});
 // =====================================
 // GOOGLE DRIVE OAUTH
 // =====================================
@@ -1755,7 +2086,7 @@ async function start() {
     app.listen(PORT, () => {
 
       console.log(
-        `FileHub running at http://localhost:${PORT} (local JSON database)`
+        `FileHub running at http://localhost:${PORT} (${isSheetsConnected() ? "Google Sheets database" : "local JSON bootstrap database; connect Sheets"})`
       );
 
     });
