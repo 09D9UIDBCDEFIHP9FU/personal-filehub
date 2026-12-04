@@ -10,6 +10,7 @@ const path = require("path");
 const fs = require("fs");
 const crypto = require("crypto");
 const { google } = require("googleapis");
+const { createClient } = require("@supabase/supabase-js");
 
 const app = express();
 app.set("trust proxy", 1);
@@ -19,6 +20,20 @@ const PORT = Number(process.env.PORT || 3000);
 const SESSION_SECRET = process.env.SESSION_SECRET || "";
 const COOKIE_NAME = "filehub_auth";
 const SESSION_TTL_SECONDS = 8 * 60 * 60;
+
+// Persistent OAuth-token storage. Render Free has an ephemeral filesystem,
+// so Supabase is the durable store; local JSON remains a development fallback.
+const SUPABASE_URL = String(process.env.SUPABASE_URL || "").trim();
+const SUPABASE_SERVICE_ROLE_KEY = String(process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
+const supabase = SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY
+  ? createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
+      auth: { persistSession: false, autoRefreshToken: false }
+    })
+  : null;
+if ((SUPABASE_URL && !SUPABASE_SERVICE_ROLE_KEY) || (!SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY)) {
+  throw new Error("Set both SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY, or leave both unset for local development.");
+}
+const persistentConnections = new Map();
 
 if (SESSION_SECRET.length < 32) {
   throw new Error(
@@ -605,15 +620,15 @@ function decryptToken(value) {
 }
 
 function readDriveConnectionFile() {
+  const cached = persistentConnections.get("drive");
+  if (cached) return cached;
   if (!fs.existsSync(CLIENT_DRIVE_STORE_FILE)) return null;
-
   const raw = fs.readFileSync(CLIENT_DRIVE_STORE_FILE, "utf8");
   return JSON.parse(raw);
 }
 
 function writeDriveConnectionFile(connection) {
   fs.mkdirSync(CLIENT_DRIVE_STORE_DIR, { recursive: true });
-
   const tempFile = `${CLIENT_DRIVE_STORE_FILE}.tmp`;
   fs.writeFileSync(tempFile, JSON.stringify(connection, null, 2), {
     encoding: "utf8",
@@ -622,15 +637,85 @@ function writeDriveConnectionFile(connection) {
   fs.renameSync(tempFile, CLIENT_DRIVE_STORE_FILE);
 }
 
-async function getClientDriveConnection() {
-  const saved = readDriveConnectionFile();
+async function persistConnection(id, connection) {
+  persistentConnections.set(id, connection);
+  if (supabase) {
+    const { error } = await supabase.from("filehub_connections").upsert({
+      id,
+      email: connection.email,
+      encrypted_refresh_token: connection.encryptedRefreshToken,
+      folder_id: connection.folderId || null,
+      status: connection.status || "connected",
+      connected_at: connection.connectedAt || new Date().toISOString()
+    }, { onConflict: "id" });
+    if (error) {
+      persistentConnections.delete(id);
+      throw new Error(`Could not save ${id} OAuth connection to Supabase: ${error.message}`);
+    }
+  }
+}
 
-  if (!saved || saved.status !== "connected" || !saved.encryptedRefreshToken) {
-    throw new Error(
-      "Client Google Drive is not connected. Admin must connect the client account first."
-    );
+async function loadPersistentConnections() {
+  if (!supabase) {
+    console.warn("Supabase credentials are not configured; OAuth connections will use local JSON files.");
+    return;
   }
 
+  const { data, error } = await supabase
+    .from("filehub_connections")
+    .select("id,email,encrypted_refresh_token,folder_id,status,connected_at")
+    .in("id", ["sheets", "drive"]);
+  if (error) throw new Error(`Could not load OAuth connections from Supabase: ${error.message}`);
+
+  for (const row of data || []) {
+    persistentConnections.set(row.id, {
+      email: row.email,
+      encryptedRefreshToken: row.encrypted_refresh_token,
+      folderId: row.folder_id || "",
+      status: row.status,
+      connectedAt: row.connected_at
+    });
+  }
+
+  // One-time migration: if Supabase has no record for a connection, import
+  // the existing encrypted local JSON token without exposing/decrypting it in logs.
+  const localFiles = [
+    { id: "sheets", file: SHEETS_TOKEN_FILE },
+    { id: "drive", file: CLIENT_DRIVE_STORE_FILE }
+  ];
+  let migrated = 0;
+
+  for (const item of localFiles) {
+    if (persistentConnections.has(item.id) || !fs.existsSync(item.file)) continue;
+    try {
+      const localConnection = JSON.parse(fs.readFileSync(item.file, "utf8"));
+      if (
+        !localConnection ||
+        localConnection.status !== "connected" ||
+        !localConnection.email ||
+        !localConnection.encryptedRefreshToken
+      ) continue;
+
+      // Verify that the existing encryption key can decrypt this token before saving.
+      decryptToken(localConnection.encryptedRefreshToken);
+      await persistConnection(item.id, localConnection);
+      migrated += 1;
+    } catch (migrationError) {
+      throw new Error(`Could not migrate local ${item.id} OAuth connection to Supabase: ${migrationError.message}`);
+    }
+  }
+
+  console.log(`Restored ${persistentConnections.size} OAuth connection(s) from Supabase.`);
+  if (migrated > 0) {
+    console.log(`Migrated ${migrated} existing local OAuth connection(s) to Supabase.`);
+  }
+}
+
+async function getClientDriveConnection() {
+  const saved = readDriveConnectionFile();
+  if (!saved || saved.status !== "connected" || !saved.encryptedRefreshToken) {
+    throw new Error("Client Google Drive is not connected. Admin must connect the client account first.");
+  }
   return {
     email: saved.email,
     folderId: saved.folderId,
@@ -639,17 +724,17 @@ async function getClientDriveConnection() {
 }
 
 async function saveClientDriveConnection(email, folderId, refreshToken) {
-  if (!refreshToken) {
-    throw new Error("Google did not provide a refresh token.");
-  }
-
-  writeDriveConnectionFile({
+  if (!refreshToken) throw new Error("Google did not provide a refresh token.");
+  const connection = {
     email,
     folderId,
     encryptedRefreshToken: encryptToken(refreshToken),
     connectedAt: new Date().toISOString(),
     status: "connected"
-  });
+  };
+  // Keep local development working, and persist a durable copy for Render.
+  writeDriveConnectionFile(connection);
+  await persistConnection("drive", connection);
 }
 
 async function driveClient() {
@@ -1710,37 +1795,37 @@ const SHEETS_TOKEN_FILE = path.join(
   "client-sheets-connection.json"
 );
 
-function saveSheetsConnection(email, refreshToken) {
-  if (!refreshToken) {
-    throw new Error("Google did not provide a Sheets refresh token.");
-  }
-
+async function saveSheetsConnection(email, refreshToken) {
+  if (!refreshToken) throw new Error("Google did not provide a Sheets refresh token.");
   fs.mkdirSync(LOCAL_DATA_DIR, { recursive: true });
-
   const connection = {
     email,
     encryptedRefreshToken: encryptToken(refreshToken),
     connectedAt: new Date().toISOString(),
     status: "connected"
   };
-
   const tempFile = `${SHEETS_TOKEN_FILE}.tmp`;
-
   fs.writeFileSync(tempFile, JSON.stringify(connection, null, 2), {
     encoding: "utf8",
     mode: 0o600
   });
-
   fs.renameSync(tempFile, SHEETS_TOKEN_FILE);
+  await persistConnection("sheets", connection);
+}
+
+function readSheetsConnection() {
+  const cached = persistentConnections.get("sheets");
+  if (cached) return cached;
+  try {
+    return JSON.parse(fs.readFileSync(SHEETS_TOKEN_FILE, "utf8"));
+  } catch {
+    return null;
+  }
 }
 
 function isSheetsConnected() {
-  try {
-    const saved = JSON.parse(fs.readFileSync(SHEETS_TOKEN_FILE, "utf8"));
-    return saved.status === "connected" && !!saved.encryptedRefreshToken;
-  } catch {
-    return false;
-  }
+  const saved = readSheetsConnection();
+  return !!(saved && saved.status === "connected" && saved.encryptedRefreshToken);
 }
 
 function getSpreadsheetId() {
@@ -1750,8 +1835,8 @@ function getSpreadsheetId() {
 }
 
 async function getSheetsApi() {
-  const saved = JSON.parse(fs.readFileSync(SHEETS_TOKEN_FILE, "utf8"));
-  if (saved.status !== "connected" || !saved.encryptedRefreshToken) {
+  const saved = readSheetsConnection();
+  if (!saved || saved.status !== "connected" || !saved.encryptedRefreshToken) {
     throw new Error("Google Sheets is not connected. Admin must connect it first.");
   }
   const oauth = createSheetsOAuthClient();
@@ -1869,7 +1954,7 @@ console.log("Google Sheet Tabs:", [...tabNames]);
       throw new Error("Users or Files tab headers do not match the required FileHub columns. Check row 1 of both tabs.");
     }
 
-    saveSheetsConnection(email, tokens.refresh_token);
+    await saveSheetsConnection(email, tokens.refresh_token);
 
     // The new client Sheet starts empty. Copy only the configured bootstrap admin;
     // old local employee/file records are deliberately not imported.
@@ -2081,6 +2166,7 @@ async function start() {
   try {
 
     ensureLocalDatabase();
+    await loadPersistentConnections();
     await ensureInitialAdmin();
 
     app.listen(PORT, () => {
@@ -2094,7 +2180,7 @@ async function start() {
   } catch (error) {
 
     console.error(
-      "FileHub startup failed. Check local data folder, environment variables and Google Drive OAuth configuration.",
+      "FileHub startup failed. Check Supabase credentials/table, local data folder, environment variables and Google OAuth configuration.",
       error
     );
 
