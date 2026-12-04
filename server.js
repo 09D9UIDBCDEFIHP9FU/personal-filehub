@@ -15,29 +15,10 @@ const app = express();
 app.set("trust proxy", 1);
 
 const PORT = Number(process.env.PORT || 3000);
-const SPREADSHEET_ID = process.env.GOOGLE_SHEETS_SPREADSHEET_ID;
-
-const SERVICE_ACCOUNT_FILE =
-  process.env.GOOGLE_APPLICATION_CREDENTIALS ||
-  (process.env.NODE_ENV === "production"
-    ? "/etc/secrets/google-service-account.json"
-    : path.join(__dirname, "google-service-account.json"));
 
 const SESSION_SECRET = process.env.SESSION_SECRET || "";
 const COOKIE_NAME = "filehub_auth";
 const SESSION_TTL_SECONDS = 8 * 60 * 60;
-
-if (!SPREADSHEET_ID) {
-  throw new Error(
-    "Missing GOOGLE_SHEETS_SPREADSHEET_ID environment variable."
-  );
-}
-
-if (!fs.existsSync(SERVICE_ACCOUNT_FILE)) {
-  throw new Error(
-    `Google service account JSON file not found at: ${SERVICE_ACCOUNT_FILE}`
-  );
-}
 
 if (SESSION_SECRET.length < 32) {
   throw new Error(
@@ -91,48 +72,82 @@ const upload = multer({
 });
 
 // =====================================
-// GOOGLE SHEETS DATABASE
+// LOCAL JSON DATABASE (temporary local development storage)
 // =====================================
 
-const sheetsAuth = new google.auth.GoogleAuth({
-  keyFile: SERVICE_ACCOUNT_FILE,
-  scopes: ["https://www.googleapis.com/auth/spreadsheets"]
-});
+const LOCAL_DATA_DIR = path.join(__dirname, "data");
+const LOCAL_DB_FILE = path.join(LOCAL_DATA_DIR, "filehub-db.json");
 
-const sheets = google.sheets({
-  version: "v4",
-  auth: sheetsAuth
-});
-
-const SHEETS_CACHE_TTL_MS = 3000;
-const sheetCache = new Map();
-
-function parseBoolean(value) {
-  return (
-    value === true ||
-    value === 1 ||
-    String(value).toLowerCase() === "true" ||
-    String(value) === "1"
-  );
+function ensureLocalDatabase() {
+  fs.mkdirSync(LOCAL_DATA_DIR, { recursive: true });
+  if (!fs.existsSync(LOCAL_DB_FILE)) {
+    fs.writeFileSync(
+      LOCAL_DB_FILE,
+      JSON.stringify({ users: [], files: [] }, null, 2),
+      { encoding: "utf8", mode: 0o600 }
+    );
+  }
 }
 
-// =====================================
-// USER DATA
-// =====================================
+function readLocalDatabase() {
+  ensureLocalDatabase();
+  try {
+    const data = JSON.parse(fs.readFileSync(LOCAL_DB_FILE, "utf8"));
+    return {
+      users: Array.isArray(data.users) ? data.users : [],
+      files: Array.isArray(data.files) ? data.files : []
+    };
+  } catch (error) {
+    throw new Error(`Local database file is invalid: ${error.message}`);
+  }
+}
 
-function makeUser(row, rowNumber) {
-  return {
-    id: String(row[0] || ""),
-    name: String(row[1] || ""),
-    email: String(row[2] || "").toLowerCase(),
-    password_hash: String(row[3] || ""),
-    role: String(row[4] || "user"),
-    active: parseBoolean(row[5]),
-    drive_folder_id: String(row[6] || ""),
-    created_at: String(row[7] || ""),
-    password_change_pending: parseBoolean(row[8]),
-    rowNumber
-  };
+function writeLocalDatabase(data) {
+  ensureLocalDatabase();
+  const tempFile = `${LOCAL_DB_FILE}.tmp`;
+  fs.writeFileSync(tempFile, JSON.stringify(data, null, 2), {
+    encoding: "utf8",
+    mode: 0o600
+  });
+  fs.renameSync(tempFile, LOCAL_DB_FILE);
+}
+
+function parseBoolean(value) {
+  return value === true || value === 1 || String(value).toLowerCase() === "true" || String(value) === "1";
+}
+
+// Accept Gmail, company emails, and valid custom-domain email addresses.
+// There is intentionally no gmail.com-only restriction.
+function isValidEmail(value) {
+  const email = String(value || "").trim().toLowerCase();
+
+  if (!email || email.length > 254 || /\\s/.test(email)) return false;
+
+  const parts = email.split("@");
+  if (parts.length !== 2) return false;
+
+  const [localPart, domain] = parts;
+
+  if (
+    !localPart ||
+    localPart.length > 64 ||
+    localPart.startsWith(".") ||
+    localPart.endsWith(".") ||
+    localPart.includes("..")
+  ) return false;
+
+  if (!domain || domain.length > 253 || !domain.includes(".")) return false;
+
+  const labels = domain.split(".");
+  if (labels.some(label =>
+    !label ||
+    label.length > 63 ||
+    label.startsWith("-") ||
+    label.endsWith("-") ||
+    !/^[a-z0-9-]+$/i.test(label)
+  )) return false;
+
+  return /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+$/i.test(localPart);
 }
 
 function safeUser(user) {
@@ -146,165 +161,60 @@ function safeUser(user) {
   };
 }
 
-// =====================================
-// FILE DATA
-// =====================================
-
-function makeFile(row, rowNumber) {
-  return {
-    id: String(row[0] || ""),
-    user_id: String(row[1] || ""),
-    name: String(row[2] || ""),
-    mime_type: String(row[3] || "application/octet-stream"),
-    size: Number(row[4] || 0),
-    drive_file_id: String(row[5] || ""),
-    created_at: String(row[6] || ""),
-    rowNumber
-  };
-}
-
-// =====================================
-// GOOGLE SHEETS READ
-// =====================================
-
-async function readRows(tab, columns) {
-  const cacheKey = `${tab}:${columns}`;
-  const now = Date.now();
-  const cached = sheetCache.get(cacheKey);
-
-  if (cached && cached.expiresAt > now && cached.rows) {
-    return cached.rows;
-  }
-
-  if (cached && cached.pending) {
-    return cached.pending;
-  }
-
-  const pending = sheets.spreadsheets.values
-    .get({
-      spreadsheetId: SPREADSHEET_ID,
-      range: `${tab}!A2:${columns}`,
-      valueRenderOption: "UNFORMATTED_VALUE"
-    })
-    .then(response => {
-      const rows = (response.data.values || [])
-        .map((row, index) => ({
-          row,
-          rowNumber: index + 2
-        }))
-        .filter(item =>
-          item.row.some(value => String(value ?? "").trim() !== "")
-        );
-
-      sheetCache.set(cacheKey, {
-        rows,
-        expiresAt: Date.now() + SHEETS_CACHE_TTL_MS
-      });
-
-      return rows;
-    })
-    .catch(error => {
-      sheetCache.delete(cacheKey);
-      throw error;
-    });
-
-  sheetCache.set(cacheKey, {
-    pending,
-    expiresAt: 0
-  });
-
-  return pending;
-}
-
-function invalidateSheetCache(tab) {
-  for (const key of sheetCache.keys()) {
-    if (key.startsWith(`${tab}:`)) {
-      sheetCache.delete(key);
-    }
-  }
-}
-
-// =====================================
-// GOOGLE SHEETS WRITE
-// =====================================
-
-async function appendRow(tab, values) {
-  await sheets.spreadsheets.values.append({
-    spreadsheetId: SPREADSHEET_ID,
-    range: `${tab}!A:${tab === "Users" ? "I" : "G"}`,
-    valueInputOption: "RAW",
-    insertDataOption: "INSERT_ROWS",
-    requestBody: {
-      values: [values]
-    }
-  });
-
-  invalidateSheetCache(tab);
-}
-
-async function updateCell(tab, cell, value) {
-  await sheets.spreadsheets.values.update({
-    spreadsheetId: SPREADSHEET_ID,
-    range: `${tab}!${cell}`,
-    valueInputOption: "RAW",
-    requestBody: {
-      values: [[value]]
-    }
-  });
-
-  invalidateSheetCache(tab);
-}
-
-async function clearRanges(ranges) {
-  if (!ranges.length) return;
-
-  await sheets.spreadsheets.values.batchClear({
-    spreadsheetId: SPREADSHEET_ID,
-    requestBody: {
-      ranges
-    }
-  });
-
-  for (const range of ranges) {
-    const tab = range.split("!")[0];
-    invalidateSheetCache(tab);
-  }
-}
-
-// =====================================
-// DATABASE HELPERS
-// =====================================
-
 async function getUsers() {
-  const rows = await readRows("Users", "I");
-
-  return rows.map(item =>
-    makeUser(item.row, item.rowNumber)
-  );
+  return readLocalDatabase().users;
 }
 
 async function getFiles() {
-  const rows = await readRows("Files", "G");
-
-  return rows.map(item =>
-    makeFile(item.row, item.rowNumber)
-  );
+  return readLocalDatabase().files;
 }
 
 async function findUserByEmail(email) {
-  const normalized = String(email || "")
-    .trim()
-    .toLowerCase();
-
-  const users = await getUsers();
-
-  return users.find(user => user.email === normalized) || null;
+  const normalized = String(email || "").trim().toLowerCase();
+  return (await getUsers()).find(user => user.email === normalized) || null;
 }
 
 async function findUserById(id) {
-  const users = await getUsers();
+  return (await getUsers()).find(user => user.id === String(id)) || null;
+}
 
-  return users.find(user => user.id === String(id)) || null;
+async function appendRow(tab, values) {
+  const db = readLocalDatabase();
+  if (tab === "Users") {
+    db.users.push({
+      id: String(values[0] || ""), name: String(values[1] || ""),
+      email: String(values[2] || "").toLowerCase(), password_hash: String(values[3] || ""),
+      role: String(values[4] || "user"), active: parseBoolean(values[5]),
+      drive_folder_id: String(values[6] || ""), created_at: String(values[7] || ""),
+      password_change_pending: parseBoolean(values[8])
+    });
+  } else if (tab === "Files") {
+    db.files.push({
+      id: String(values[0] || ""), user_id: String(values[1] || ""),
+      name: String(values[2] || ""), mime_type: String(values[3] || "application/octet-stream"),
+      size: Number(values[4] || 0), drive_file_id: String(values[5] || ""),
+      created_at: String(values[6] || "")
+    });
+  } else {
+    throw new Error(`Unknown local database collection: ${tab}`);
+  }
+  writeLocalDatabase(db);
+}
+
+async function updateUser(id, updates) {
+  const db = readLocalDatabase();
+  const user = db.users.find(item => item.id === String(id));
+  if (!user) throw new Error("User not found in local database.");
+  Object.assign(user, updates);
+  writeLocalDatabase(db);
+  return user;
+}
+
+async function deleteUserAndFiles(id) {
+  const db = readLocalDatabase();
+  db.users = db.users.filter(user => user.id !== String(id));
+  db.files = db.files.filter(file => file.user_id !== String(id));
+  writeLocalDatabase(db);
 }
 
 // =====================================
@@ -484,36 +394,140 @@ async function requireAdmin(req, res, next) {
   });
 }
 
+
 // =====================================
-// GOOGLE DRIVE OAUTH CLIENT
+// CLIENT GOOGLE DRIVE - ENCRYPTED OAUTH
 // =====================================
 
-function driveClient() {
-  const {
-    GOOGLE_CLIENT_ID,
-    GOOGLE_CLIENT_SECRET,
-    GOOGLE_REDIRECT_URI,
-    GOOGLE_REFRESH_TOKEN
-  } = process.env;
+function createOAuthClient() {
+  const clientId = String(process.env.GOOGLE_CLIENT_ID || "").trim();
+  const clientSecret = String(process.env.GOOGLE_CLIENT_SECRET || "").trim();
+  const redirectUri = String(
+    process.env.GOOGLE_REDIRECT_URI ||
+    `${process.env.APP_BASE_URL || `http://localhost:${PORT}`}/auth/google/callback`
+  ).trim();
 
-  if (
-    !GOOGLE_CLIENT_ID ||
-    !GOOGLE_CLIENT_SECRET ||
-    !GOOGLE_REFRESH_TOKEN
-  ) {
+  if (!clientId || !clientSecret) {
+    throw new Error("Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in your .env file.");
+  }
+
+  return new google.auth.OAuth2(clientId, clientSecret, redirectUri);
+}
+
+const CLIENT_DRIVE_STORE_DIR = path.join(__dirname, "data");
+const CLIENT_DRIVE_STORE_FILE = path.join(
+  CLIENT_DRIVE_STORE_DIR,
+  "client-drive-connection.json"
+);
+
+function getEncryptionKey() {
+  const key = process.env.CLIENT_DRIVE_TOKEN_ENCRYPTION_KEY || "";
+
+  if (!/^[a-f0-9]{64}$/i.test(key)) {
     throw new Error(
-      "Google Drive is not configured. Add OAuth credentials and refresh token to Render Environment."
+      "CLIENT_DRIVE_TOKEN_ENCRYPTION_KEY must be a 64-character hexadecimal key."
     );
   }
 
-  const oauth = new google.auth.OAuth2(
-    GOOGLE_CLIENT_ID,
-    GOOGLE_CLIENT_SECRET,
-    GOOGLE_REDIRECT_URI
+  return Buffer.from(key, "hex");
+}
+
+function encryptToken(value) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv(
+    "aes-256-gcm",
+    getEncryptionKey(),
+    iv
   );
 
+  const encrypted = Buffer.concat([
+    cipher.update(value, "utf8"),
+    cipher.final()
+  ]);
+
+  return [
+    iv.toString("hex"),
+    cipher.getAuthTag().toString("hex"),
+    encrypted.toString("hex")
+  ].join(".");
+}
+
+function decryptToken(value) {
+  const parts = String(value || "").split(".");
+
+  if (parts.length !== 3) {
+    throw new Error("Stored Drive token has an invalid format.");
+  }
+
+  const [ivHex, tagHex, encryptedHex] = parts;
+  const decipher = crypto.createDecipheriv(
+    "aes-256-gcm",
+    getEncryptionKey(),
+    Buffer.from(ivHex, "hex")
+  );
+
+  decipher.setAuthTag(Buffer.from(tagHex, "hex"));
+
+  return Buffer.concat([
+    decipher.update(Buffer.from(encryptedHex, "hex")),
+    decipher.final()
+  ]).toString("utf8");
+}
+
+function readDriveConnectionFile() {
+  if (!fs.existsSync(CLIENT_DRIVE_STORE_FILE)) return null;
+
+  const raw = fs.readFileSync(CLIENT_DRIVE_STORE_FILE, "utf8");
+  return JSON.parse(raw);
+}
+
+function writeDriveConnectionFile(connection) {
+  fs.mkdirSync(CLIENT_DRIVE_STORE_DIR, { recursive: true });
+
+  const tempFile = `${CLIENT_DRIVE_STORE_FILE}.tmp`;
+  fs.writeFileSync(tempFile, JSON.stringify(connection, null, 2), {
+    encoding: "utf8",
+    mode: 0o600
+  });
+  fs.renameSync(tempFile, CLIENT_DRIVE_STORE_FILE);
+}
+
+async function getClientDriveConnection() {
+  const saved = readDriveConnectionFile();
+
+  if (!saved || saved.status !== "connected" || !saved.encryptedRefreshToken) {
+    throw new Error(
+      "Client Google Drive is not connected. Admin must connect the client account first."
+    );
+  }
+
+  return {
+    email: saved.email,
+    folderId: saved.folderId,
+    refreshToken: decryptToken(saved.encryptedRefreshToken)
+  };
+}
+
+async function saveClientDriveConnection(email, folderId, refreshToken) {
+  if (!refreshToken) {
+    throw new Error("Google did not provide a refresh token.");
+  }
+
+  writeDriveConnectionFile({
+    email,
+    folderId,
+    encryptedRefreshToken: encryptToken(refreshToken),
+    connectedAt: new Date().toISOString(),
+    status: "connected"
+  });
+}
+
+async function driveClient() {
+  const connection = await getClientDriveConnection();
+  const oauth = createOAuthClient();
+
   oauth.setCredentials({
-    refresh_token: GOOGLE_REFRESH_TOKEN
+    refresh_token: connection.refreshToken
   });
 
   return google.drive({
@@ -522,54 +536,71 @@ function driveClient() {
   });
 }
 
-// =====================================
-// CREATE USER'S ROOT DRIVE FOLDER
-// =====================================
+// Validate that the configured folder is accessible
+async function validateClientRootFolder(drive, folderId) {
+  if (!folderId) {
+    throw new Error("CLIENT_DRIVE_ROOT_FOLDER_ID is missing.");
+  }
 
+  const result = await drive.files.get({
+    fileId: folderId,
+    fields: "id,name,mimeType,trashed"
+  });
+
+  if (
+    result.data.mimeType !== "application/vnd.google-apps.folder" ||
+    result.data.trashed
+  ) {
+    throw new Error("Configured client Drive location is not a valid folder.");
+  }
+
+  return result.data;
+}
+
+// Create employee's root folder inside Taqbit QLP
 async function createDriveFolder(name) {
-  const drive = driveClient();
+  const drive = await driveClient();
+  const connection = await getClientDriveConnection();
 
   const safeName = String(name || "")
     .trim()
     .replace(/[\\/]/g, "_");
 
   if (!safeName) {
-    throw new Error(
-      "A valid user name is required to create the Drive folder."
-    );
+    throw new Error("A valid employee name is required.");
   }
 
-  const metadata = {
-    name: safeName,
-    mimeType: "application/vnd.google-apps.folder"
-  };
-
-  if (process.env.GOOGLE_DRIVE_ROOT_FOLDER_ID) {
-    metadata.parents = [
-      process.env.GOOGLE_DRIVE_ROOT_FOLDER_ID
-    ];
-  }
+  await validateClientRootFolder(drive, connection.folderId);
 
   const result = await drive.files.create({
-    requestBody: metadata,
+    requestBody: {
+      name: safeName,
+      mimeType: "application/vnd.google-apps.folder",
+      parents: [connection.folderId]
+    },
     fields: "id,name"
   });
 
   return result.data.id;
 }
 
-// =====================================
-// LIST USER'S EXISTING SUBFOLDERS
-// =====================================
+async function ensureUserDriveFolder(user) {
+  if (!user) throw new Error("User account was not found.");
+  if (user.drive_folder_id) return user.drive_folder_id;
 
+  const folderId = await createDriveFolder(user.name);
+  await updateUser(user.id, { drive_folder_id: folderId });
+  user.drive_folder_id = folderId;
+  return folderId;
+}
+
+// List direct subfolders of employee folder
 async function listUserSubfolders(rootFolderId) {
-  if (!rootFolderId) {
-    throw new Error(
-      "User Drive folder is not configured."
-    );
-  }
+  const drive = await driveClient();
 
-  const drive = driveClient();
+  if (!rootFolderId) {
+    throw new Error("Employee Drive folder is missing.");
+  }
 
   const result = await drive.files.list({
     q: `'${rootFolderId}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
@@ -581,28 +612,17 @@ async function listUserSubfolders(rootFolderId) {
   return result.data.files || [];
 }
 
-// =====================================
-// CREATE NEW USER SUBFOLDER
-// =====================================
-
+// Create a subfolder inside employee folder
 async function createUserSubfolder(name, parentFolderId) {
   const safeName = String(name || "")
     .trim()
     .replace(/[\\/]/g, "_");
 
   if (!safeName || safeName.length > 80) {
-    throw new Error(
-      "Folder name must be between 1 and 80 characters."
-    );
+    throw new Error("Folder name must be between 1 and 80 characters.");
   }
 
-  if (!parentFolderId) {
-    throw new Error(
-      "User Drive folder is not configured."
-    );
-  }
-
-  const drive = driveClient();
+  const drive = await driveClient();
 
   const result = await drive.files.create({
     requestBody: {
@@ -621,7 +641,7 @@ async function createUserSubfolder(name, parentFolderId) {
 // =====================================
 
 async function uploadToDrive(file, folderId) {
-  const drive = driveClient();
+ const drive = await driveClient();
 
   const { Readable } = require("stream");
 
@@ -670,7 +690,7 @@ async function ensureInitialAdmin() {
 
   if (existing) {
     console.log(
-      "Initial admin account already exists in Google Sheets:",
+      "Initial admin account already exists in local JSON database:",
       adminEmail
     );
 
@@ -678,23 +698,12 @@ async function ensureInitialAdmin() {
   }
 
   const admin = [
-    crypto.randomUUID(),
-    process.env.ADMIN_NAME || "Admin",
-    adminEmail,
-    bcrypt.hashSync(adminPassword, 12),
-    "admin",
-    "1",
-    "",
-    new Date().toISOString(),
-    "0"
+    crypto.randomUUID(), process.env.ADMIN_NAME || "Admin", adminEmail,
+    bcrypt.hashSync(adminPassword, 12), "admin", "1", "",
+    new Date().toISOString(), "0"
   ];
-
   await appendRow("Users", admin);
-
-  console.log(
-    "Initial admin account created in Google Sheets:",
-    adminEmail
-  );
+  console.log("Initial admin account created in local JSON database:", adminEmail);
 }
 
 // =====================================
@@ -703,30 +712,13 @@ async function ensureInitialAdmin() {
 
 app.get("/api/health", async (_req, res) => {
   try {
-    await sheets.spreadsheets.values.get({
-      spreadsheetId: SPREADSHEET_ID,
-      range: "Users!A1:I1"
-    });
-
-    res.json({
-      ok: true,
-      database: "google-sheets",
-      driveConfigured: !!(
-        process.env.GOOGLE_CLIENT_ID &&
-        process.env.GOOGLE_REFRESH_TOKEN
-      )
-    });
-
+    const db = readLocalDatabase();
+    let driveConnected = false;
+    try { driveConnected = !!(await getClientDriveConnection()); } catch { driveConnected = false; }
+    res.json({ ok: true, database: "local-json", users: db.users.length, files: db.files.length, driveConnected });
   } catch (error) {
-    console.error(
-      "Health check failed:",
-      error.message
-    );
-
-    res.status(503).json({
-      ok: false,
-      database: "unavailable"
-    });
+    console.error("Health check failed:", error.message);
+    res.status(503).json({ ok: false, database: "unavailable" });
   }
 });
 
@@ -836,26 +828,10 @@ app.post(
       // D = password_hash
       // I = password_change_pending
 
-      await sheets.spreadsheets.values.batchUpdate({
-        spreadsheetId: SPREADSHEET_ID,
-
-        requestBody: {
-          valueInputOption: "RAW",
-
-          data: [
-            {
-              range: `Users!D${req.currentUser.rowNumber}`,
-              values: [[newHash]]
-            },
-            {
-              range: `Users!I${req.currentUser.rowNumber}`,
-              values: [["0"]]
-            }
-          ]
-        }
+      await updateUser(req.currentUser.id, {
+        password_hash: newHash,
+        password_change_pending: false
       });
-
-      invalidateSheetCache("Users");
 
       return res.json({
         ok: true,
@@ -958,7 +934,7 @@ app.get(
       );
 
       return res.status(503).json({
-        error: "Could not load users from Google Sheets."
+        error: "Could not load users from local database."
       });
     }
   }
@@ -989,7 +965,7 @@ app.post(
 
     if (
       !name ||
-      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
+      !isValidEmail(email)
     ) {
       return res.status(400).json({
         error: "Enter a valid name and email."
@@ -1019,8 +995,18 @@ app.post(
         });
       }
 
-      // Each employee gets their own Google Drive root folder.
-      const folderId = await createDriveFolder(name);
+      // Drive is connected separately from Google Sheets. If no client Drive
+      // account is connected yet, create the user without a Drive folder;
+      // the admin can connect Drive and provision folders afterward.
+      let folderId = "";
+      try {
+        folderId = await createDriveFolder(name);
+      } catch (driveError) {
+        if (!/not connected/i.test(String(driveError.message || ""))) {
+          throw driveError;
+        }
+        console.warn("User created without a Drive folder; connect client Drive first.");
+      }
 
       const newUser = [
         crypto.randomUUID(),
@@ -1046,8 +1032,9 @@ app.post(
           createdAt: newUser[7]
         },
 
-        message:
-          "User created and Google Drive folder prepared."
+        message: folderId
+          ? "User created and Google Drive folder prepared."
+          : "User created. Connect the client Google Drive to enable file storage."
       });
 
     } catch (error) {
@@ -1057,9 +1044,7 @@ app.post(
       );
 
       return res.status(500).json({
-        error:
-          "Could not create user or Drive folder. " +
-          error.message
+        error: "Could not create user or Drive folder. Check the Drive connection and server logs."
       });
     }
   }
@@ -1113,27 +1098,10 @@ app.patch(
 
       // D = password_hash
       // I = password_change_pending
-      await sheets.spreadsheets.values.batchUpdate({
-        spreadsheetId: SPREADSHEET_ID,
-
-        requestBody: {
-          valueInputOption: "RAW",
-
-          data: [
-            {
-              range: `Users!D${user.rowNumber}`,
-              values: [[newPasswordHash]]
-            },
-            {
-              range: `Users!I${user.rowNumber}`,
-              values: [["1"]]
-            }
-          ]
-        }
+      await updateUser(user.id, {
+        password_hash: newPasswordHash,
+        password_change_pending: true
       });
-
-      // Clear cached user data
-      invalidateSheetCache("Users");
 
       return res.json({
         ok: true,
@@ -1169,11 +1137,7 @@ app.patch(
         });
       }
 
-      await updateCell(
-        "Users",
-        `F${user.rowNumber}`,
-        req.body.active ? "1" : "0"
-      );
+      await updateUser(user.id, { active: parseBoolean(req.body.active) });
 
       return res.json({
         ok: true
@@ -1209,21 +1173,7 @@ app.delete(
         });
       }
 
-      const files = await getFiles();
-
-      const ranges = [
-        `Users!A${user.rowNumber}:I${user.rowNumber}`
-      ];
-
-      for (const file of files) {
-        if (file.user_id === user.id) {
-          ranges.push(
-            `Files!A${file.rowNumber}:G${file.rowNumber}`
-          );
-        }
-      }
-
-      await clearRanges(ranges);
+      await deleteUserAndFiles(user.id);
 
       return res.json({
         ok: true
@@ -1255,23 +1205,16 @@ app.get(
         req.currentUser.id
       );
 
-      if (
-        !user ||
-        !user.active ||
-        !user.drive_folder_id
-      ) {
-        return res.status(400).json({
-          error: "Your personal Drive folder is not configured."
-        });
+      if (!user || !user.active) {
+        return res.status(401).json({ error: "Your account is unavailable." });
       }
 
-      const folders = await listUserSubfolders(
-        user.drive_folder_id
-      );
+      const personalFolderId = await ensureUserDriveFolder(user);
+      const folders = await listUserSubfolders(personalFolderId);
 
       return res.json({
         rootFolder: {
-          id: user.drive_folder_id,
+          id: personalFolderId,
           name: "My main folder"
         },
 
@@ -1331,7 +1274,7 @@ app.get(
       );
 
       return res.status(503).json({
-        error: "Could not load files from Google Sheets."
+        error: "Could not load files from local database."
       });
     }
   }
@@ -1368,15 +1311,11 @@ app.post(
             req.currentUser.id
           );
 
-          if (
-            !user ||
-            !user.active ||
-            !user.drive_folder_id
-          ) {
-            return res.status(400).json({
-              error: "Your personal Drive folder is not configured."
-            });
+          if (!user || !user.active) {
+            return res.status(401).json({ error: "Your account is unavailable." });
           }
+
+          const personalFolderId = await ensureUserDriveFolder(user);
 
           const folderMode = String(
             req.body.folderMode || "existing"
@@ -1585,7 +1524,7 @@ app.get(
         });
       }
 
-      const drive = driveClient();
+      const drive = await driveClient();
 
       const response = await drive.files.get(
         {
@@ -1628,64 +1567,165 @@ app.get(
 // GOOGLE DRIVE OAUTH
 // =====================================
 
-app.get(
-  "/auth/google",
-  requireAdmin,
-  (_req, res) => {
 
-    const oauth = new google.auth.OAuth2(
-      process.env.GOOGLE_CLIENT_ID,
-      process.env.GOOGLE_CLIENT_SECRET,
-      process.env.GOOGLE_REDIRECT_URI
-    );
+// =====================================
+// ADMIN - CONNECT CLIENT GOOGLE DRIVE
+// =====================================
+
+app.get("/auth/google", requireAdmin, async (req, res) => {
+  try {
+    const oauth = createOAuthClient();
+
+    const statePayload = {
+      uid: req.currentUser.id,
+      exp: Math.floor(Date.now() / 1000) + 10 * 60
+    };
+
+    const state = signSession(statePayload);
 
     const url = oauth.generateAuthUrl({
       access_type: "offline",
       prompt: "consent",
-
+      include_granted_scopes: true,
+      state,
       scope: [
+        "openid",
+        "email",
         "https://www.googleapis.com/auth/drive"
       ]
     });
 
     res.redirect(url);
+
+  } catch (error) {
+    console.error("Drive OAuth start failed:", error);
+    res.status(500).send("Could not start Google Drive connection.");
   }
-);
+});
 
-app.get(
-  "/auth/google/callback",
-  requireAdmin,
-  async (req, res) => {
+app.get("/auth/google/callback", async (req, res) => {
+  try {
+    if (req.query.error) {
+      return res.status(400).send("Google Drive connection was cancelled.");
+    }
 
-    try {
-      const oauth = new google.auth.OAuth2(
-        process.env.GOOGLE_CLIENT_ID,
-        process.env.GOOGLE_CLIENT_SECRET,
-        process.env.GOOGLE_REDIRECT_URI
-      );
+    // Validate the signed state and confirm that the initiating account is still an admin.
+    const state = verifySession(String(req.query.state || ""));
+    if (!state || !state.uid || !req.query.code) {
+      return res.status(400).send("Invalid or expired Google OAuth request. Please reconnect from the admin panel.");
+    }
 
-      const { tokens } = await oauth.getToken(
-        req.query.code
-      );
+    const adminUser = await findUserById(state.uid);
+    if (!adminUser || adminUser.role !== "admin" || !adminUser.active) {
+      return res.status(403).send("Only an active admin can connect Google Drive.");
+    }
 
-      if (tokens.refresh_token) {
-        console.log(
-          "Google OAuth returned a refresh token. Configure it securely as GOOGLE_REFRESH_TOKEN; do not share it."
-        );
-      }
+    const oauth = createOAuthClient();
+    const { tokens } = await oauth.getToken(String(req.query.code));
 
-      res.send(
-        "Google Drive OAuth completed. Configure any newly issued refresh token securely in Render Environment, then redeploy."
-      );
-
-    } catch (error) {
-
-      res.status(500).send(
-        "Google OAuth failed: " + error.message
+    if (!tokens.refresh_token) {
+      throw new Error(
+        "Google did not return a refresh token. Remove this app from your Google Account third-party access and reconnect using the admin panel."
       );
     }
+
+    oauth.setCredentials(tokens);
+
+    const oauth2 = google.oauth2({ version: "v2", auth: oauth });
+    const profile = await oauth2.userinfo.get();
+    const clientEmail = String(profile.data.email || "").trim().toLowerCase();
+
+    if (!clientEmail) {
+      throw new Error("Could not identify the connected Google account.");
+    }
+
+    const drive = google.drive({ version: "v3", auth: oauth });
+
+    // If no root folder ID is configured, create the FileHub root folder automatically
+    // in the Google Drive account that was just authorized.
+    let rootFolderId = String(process.env.CLIENT_DRIVE_ROOT_FOLDER_ID || "").trim();
+
+    if (rootFolderId) {
+      await validateClientRootFolder(drive, rootFolderId);
+    } else {
+      const rootResult = await drive.files.create({
+        requestBody: {
+          name: "Personal FileHub",
+          mimeType: "application/vnd.google-apps.folder"
+        },
+        fields: "id,name"
+      });
+      rootFolderId = rootResult.data.id;
+      console.log(`Created Personal FileHub root folder in ${clientEmail}: ${rootFolderId}`);
+    }
+
+    // Save the authorized Drive connection before provisioning employee folders.
+    await saveClientDriveConnection(clientEmail, rootFolderId, tokens.refresh_token);
+
+    const pendingUsers = (await getUsers()).filter(
+      user => user.role === "user" && user.active && !user.drive_folder_id
+    );
+
+    let createdCount = 0;
+    for (const pendingUser of pendingUsers) {
+      try {
+        const employeeFolderId = await createDriveFolder(pendingUser.name);
+        await updateUser(pendingUser.id, { drive_folder_id: employeeFolderId });
+        createdCount += 1;
+        console.log(`Drive folder created for ${pendingUser.email}`);
+      } catch (provisionError) {
+        console.error(
+          `Could not create Drive folder for ${pendingUser.email}:`,
+          provisionError.message
+        );
+      }
+    }
+
+    res.send(`
+      <!doctype html>
+      <html>
+      <head><title>Drive Connected</title></head>
+      <body style="font-family:Arial;padding:40px">
+        <h2>Google Drive connected successfully</h2>
+        <p>Connected account: ${clientEmail.replace(/[&<>"']/g, "")}</p>
+        <p>Personal FileHub root folder is ready. Employee folders created: ${createdCount}.</p>
+        <a href="/admin.html">Return to Admin Panel</a>
+      </body>
+      </html>
+    `);
+  } catch (error) {
+    console.error("Google OAuth callback failed:", error);
+    const safeMessage = String(error.message || "Unknown error").replace(/[&<>"']/g, "");
+    res.status(500).send(`
+      <!doctype html>
+      <html>
+      <head><title>Drive Connection Failed</title></head>
+      <body style="font-family:Arial;padding:40px">
+        <h2>Google Drive connection failed</h2>
+        <p>${safeMessage}</p>
+        <p>Check the server terminal for the full error, then reconnect from the admin panel.</p>
+        <a href="/admin.html">Return to Admin Panel</a>
+      </body>
+      </html>
+    `);
   }
-);
+});
+
+app.get("/api/admin/drive/status", requireAdmin, async (_req, res) => {
+  try {
+    const connection = await getClientDriveConnection();
+
+    res.json({
+      connected: true,
+      email: connection.email,
+      folderId: connection.folderId
+    });
+
+  } catch {
+    res.json({ connected: false });
+  }
+});
+
 
 // =====================================
 // GLOBAL ERROR HANDLER
@@ -1709,24 +1749,13 @@ async function start() {
 
   try {
 
-    // Verify Users sheet including column I.
-    await sheets.spreadsheets.values.get({
-      spreadsheetId: SPREADSHEET_ID,
-      range: "Users!A1:I1"
-    });
-
-    // Verify Files sheet.
-    await sheets.spreadsheets.values.get({
-      spreadsheetId: SPREADSHEET_ID,
-      range: "Files!A1:G1"
-    });
-
+    ensureLocalDatabase();
     await ensureInitialAdmin();
 
     app.listen(PORT, () => {
 
       console.log(
-        `FileHub running at http://localhost:${PORT} (Google Sheets database)`
+        `FileHub running at http://localhost:${PORT} (local JSON database)`
       );
 
     });
@@ -1734,7 +1763,7 @@ async function start() {
   } catch (error) {
 
     console.error(
-      "FileHub startup failed. Check Google Sheets tabs, sharing, service-account secret file and environment variables.",
+      "FileHub startup failed. Check local data folder, environment variables and Google Drive OAuth configuration.",
       error
     );
 
