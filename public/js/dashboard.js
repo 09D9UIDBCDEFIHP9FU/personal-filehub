@@ -368,217 +368,206 @@ document.addEventListener("DOMContentLoaded", () => {
 
 
   // =====================================
-  // UPLOAD FILE
+  // DIRECT CHUNKED GOOGLE DRIVE UPLOAD
   // =====================================
 
-  uploadForm.addEventListener("submit", event => {
+  function updateProgress(percent, label) {
+    const safePercent = Math.max(0, Math.min(100, percent));
+    progressBar.style.width = safePercent + "%";
+    progressText.textContent = label || `Uploading... ${Math.round(safePercent)}%`;
+  }
 
+  function driveRequest(url, options) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open(options.method || "PUT", url, true);
+      Object.entries(options.headers || {}).forEach(([key, value]) => xhr.setRequestHeader(key, value));
+      xhr.onload = () => resolve({ status: xhr.status, text: xhr.responseText, range: xhr.getResponseHeader("Range") });
+      xhr.onerror = () => reject(new Error("Network connection interrupted during upload."));
+      xhr.ontimeout = () => reject(new Error("Upload request timed out."));
+      xhr.timeout = 0;
+      if (options.onProgress) {
+        xhr.upload.onprogress = event => {
+          if (event.lengthComputable) options.onProgress(event.loaded, event.total);
+        };
+      }
+      xhr.send(options.body || null);
+    });
+  }
+
+  function parseDriveRange(rangeHeader) {
+    if (!rangeHeader) return 0;
+    const match = String(rangeHeader).match(/bytes=0-(\d+)/i);
+    return match ? Number(match[1]) + 1 : 0;
+  }
+
+  async function queryDriveUploadOffset(sessionUrl, fileSize) {
+    const status = await driveRequest(sessionUrl, {
+      method: "PUT",
+      headers: { "Content-Range": `bytes */${fileSize}` }
+    });
+    if (status.status === 200 || status.status === 201) {
+      return { complete: true, metadata: JSON.parse(status.text || "{}") };
+    }
+    if (status.status !== 308) {
+      throw new Error(`Could not resume upload (Google Drive ${status.status}). Start the upload again.`);
+    }
+    return { complete: false, offset: parseDriveRange(status.range) };
+  }
+
+  async function uploadDriveChunks(sessionUrl, file, chunkSize) {
+    let offset = 0;
+    let completedMetadata = null;
+    const maxRetries = 5;
+
+    while (offset < file.size) {
+      const end = Math.min(offset + chunkSize, file.size);
+      const chunk = file.slice(offset, end);
+      let attempt = 0;
+      let response;
+
+      while (attempt <= maxRetries) {
+        try {
+          response = await driveRequest(sessionUrl, {
+            method: "PUT",
+            headers: {
+              "Content-Type": "application/octet-stream",
+              "Content-Range": `bytes ${offset}-${end - 1}/${file.size}`
+            },
+            body: chunk,
+            onProgress: (loaded, total) => {
+              const percent = ((offset + Math.min(loaded, total)) / file.size) * 100;
+              updateProgress(percent, `Uploading... ${Math.floor(percent)}%`);
+            }
+          });
+          if (response.status >= 500) throw new Error(`Google Drive temporary error (${response.status}).`);
+          break;
+        } catch (error) {
+          attempt += 1;
+          if (attempt > maxRetries) throw error;
+          updateProgress((offset / file.size) * 100, `Connection interrupted. Checking upload... (retry ${attempt}/${maxRetries})`);
+          await new Promise(resolve => setTimeout(resolve, Math.min(1000 * (2 ** (attempt - 1)), 10000)));
+          const state = await queryDriveUploadOffset(sessionUrl, file.size);
+          if (state.complete) {
+            completedMetadata = state.metadata;
+            break;
+          }
+          offset = state.offset;
+          if (offset >= end) break;
+        }
+      }
+
+      if (completedMetadata) break;
+      if (!response) continue;
+
+      if (response.status === 308) {
+        let nextOffset = parseDriveRange(response.range);
+        if (!nextOffset) {
+          const state = await queryDriveUploadOffset(sessionUrl, file.size);
+          if (state.complete) {
+            completedMetadata = state.metadata;
+            break;
+          }
+          nextOffset = state.offset;
+        }
+        if (nextOffset <= offset) throw new Error("Google Drive did not confirm the uploaded chunk. Please retry.");
+        offset = nextOffset;
+        updateProgress((offset / file.size) * 100, `Uploading... ${Math.floor((offset / file.size) * 100)}%`);
+      } else if (response.status === 200 || response.status === 201) {
+        completedMetadata = JSON.parse(response.text || "{}");
+        offset = file.size;
+      } else {
+        let message = `Google Drive upload failed (${response.status}).`;
+        try { message = JSON.parse(response.text).error?.message || message; } catch {}
+        throw new Error(message);
+      }
+    }
+
+    if (!completedMetadata) {
+      const state = await queryDriveUploadOffset(sessionUrl, file.size);
+      if (!state.complete) throw new Error("Upload is not complete yet. Please retry.");
+      completedMetadata = state.metadata;
+    }
+    return completedMetadata;
+  }
+
+  uploadForm.addEventListener("submit", async event => {
     event.preventDefault();
-
     const file = fileInput.files[0];
-
     if (!file) {
-
       uploadMessage.textContent = "Please select a file first.";
-
       return;
-
     }
 
-
-    const mode = document.querySelector(
-      'input[name="folderMode"]:checked'
-    )?.value || "existing";
-
-
-    // Validate existing folder selection
+    const mode = document.querySelector('input[name="folderMode"]:checked')?.value || "existing";
     if (mode === "existing" && !existingFolderSelect.value) {
-
       uploadMessage.textContent = "Please select an existing folder.";
-
       uploadMessage.style.color = "#bd4a4a";
-
       return;
-
     }
-
-
-    // Validate new folder name
     if (mode === "new" && !newFolderName.value.trim()) {
-
       uploadMessage.textContent = "Please enter a new folder name.";
-
       uploadMessage.style.color = "#bd4a4a";
-
       newFolderName.focus();
-
       return;
-
     }
-
-
     if (mode === "new" && newFolderName.value.trim().length > 80) {
-
-      uploadMessage.textContent =
-        "Folder name must not exceed 80 characters.";
-
+      uploadMessage.textContent = "Folder name must not exceed 80 characters.";
       return;
-
     }
-
-
-    // Form data
-    const formData = new FormData();
-
-    formData.append("file", file);
-
-    formData.append("folderMode", mode);
-
-
-    if (mode === "existing") {
-
-      formData.append(
-        "folderId",
-        existingFolderSelect.value
-      );
-
-    } else {
-
-      formData.append(
-        "newFolderName",
-        newFolderName.value.trim()
-      );
-
-    }
-
-
-    // Reset upload messages
-    uploadMessage.textContent = "";
-
-    uploadMessage.style.color = "var(--green)";
-
-    progressWrap.hidden = false;
-
-    progressBar.style.width = "0%";
-
-    progressText.textContent = "Uploading...";
-
 
     uploadBtn.disabled = true;
+    uploadBtn.textContent = "Preparing upload...";
+    uploadMessage.textContent = "";
+    progressWrap.hidden = false;
+    updateProgress(0, "Preparing secure Google Drive upload...");
 
-    uploadBtn.textContent = "Uploading...";
+    try {
+      const sessionPayload = {
+        name: file.name,
+        mimeType: file.type || "application/octet-stream",
+        size: file.size,
+        folderMode: mode
+      };
+      if (mode === "existing") sessionPayload.folderId = existingFolderSelect.value;
+      else sessionPayload.newFolderName = newFolderName.value.trim();
 
+      const session = await api("/api/files/upload-session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(sessionPayload)
+      });
 
-    const xhr = new XMLHttpRequest();
+      uploadBtn.textContent = "Uploading to Google Drive...";
+      const driveFile = await uploadDriveChunks(session.sessionUrl, file, session.chunkSize || 8 * 1024 * 1024);
+      updateProgress(100, "Upload complete. Saving file details...");
 
-    xhr.open("POST", "/api/files/upload");
+      const result = await api("/api/files/upload-complete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ uploadProof: session.uploadProof, driveFileId: driveFile.id })
+      });
 
-    xhr.withCredentials = true;
-
-
-    // Upload progress
-    xhr.upload.onprogress = event => {
-
-      if (event.lengthComputable) {
-
-        const percentage = Math.round(
-          (event.loaded / event.total) * 100
-        );
-
-        progressBar.style.width = percentage + "%";
-
-        progressText.textContent =
-          `Uploading... ${percentage}%`;
-
-      }
-
-    };
-
-
-    // Upload complete
-    xhr.onload = async () => {
-
-      uploadBtn.disabled = false;
-
-      uploadBtn.innerHTML =
-        'Upload to Drive <span>→</span>';
-
-      progressWrap.hidden = true;
-
-      try {
-
-        const result = JSON.parse(xhr.responseText || "{}");
-
-        if (xhr.status < 200 || xhr.status >= 300) {
-
-          throw new Error(
-            result.error || "Upload failed."
-          );
-
-        }
-
-
-        uploadMessage.style.color = "#17865d";
-
-        uploadMessage.textContent =
-          `File uploaded successfully to "${result.destinationFolder}".`;
-
-
-        // Reset form
-        uploadForm.reset();
-
-        fileName.textContent = "No file selected";
-
-        folderDestination.hidden = true;
-
-        existingFolderWrap.hidden = false;
-
-        newFolderWrap.hidden = true;
-
-        newFolderName.required = false;
-
-        progressBar.style.width = "0%";
-
-
-        // Reload folder and file list
-        await Promise.all([
-          loadFolders(),
-          loadFiles()
-        ]);
-
-      } catch (error) {
-
-        uploadMessage.style.color = "#bd4a4a";
-
-        uploadMessage.textContent = error.message;
-
-      }
-
-    };
-
-
-    // Network error
-    xhr.onerror = () => {
-
-      uploadBtn.disabled = false;
-
-      uploadBtn.innerHTML =
-        'Upload to Drive <span>→</span>';
-
-      progressWrap.hidden = true;
-
+      uploadMessage.style.color = "#17865d";
+      uploadMessage.textContent = `File uploaded successfully to "${result.destinationFolder}".`;
+      uploadForm.reset();
+      fileName.textContent = "No file selected";
+      folderDestination.hidden = true;
+      existingFolderWrap.hidden = false;
+      newFolderWrap.hidden = true;
+      newFolderName.required = false;
+      await Promise.all([loadFolders(), loadFiles()]);
+    } catch (error) {
       uploadMessage.style.color = "#bd4a4a";
-
-      uploadMessage.textContent =
-        "Network error. Please try again.";
-
-    };
-
-
-    xhr.send(formData);
-
+      uploadMessage.textContent = error.message || "Upload failed. Please try again.";
+    } finally {
+      uploadBtn.disabled = false;
+      uploadBtn.innerHTML = 'Upload to Drive <span>→</span>';
+      if (uploadMessage.style.color === "#17865d") {
+        setTimeout(() => { progressWrap.hidden = true; updateProgress(0, "Uploading…"); }, 1200);
+      }
+    }
   });
-
 
   // =====================================
   // REFRESH FILES

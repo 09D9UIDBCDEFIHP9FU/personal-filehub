@@ -58,33 +58,20 @@ const loginLimiter = rateLimit({
 });
 
 // =====================================
-// MULTER UPLOAD CONFIGURATION
+// DIRECT GOOGLE DRIVE RESUMABLE UPLOAD CONFIGURATION
 // =====================================
 
-const uploadLimitMb = Math.max(
-  1,
-  Number(process.env.MAX_FILE_SIZE_MB || 500)
+// Google Drive supports individual files up to 5 TB. Keep an optional
+// application-level cap so the owner can lower it without changing code.
+const DRIVE_MAX_FILE_SIZE_BYTES = 5 * 1000 * 1000 * 1000 * 1000;
+const DEFAULT_MAX_FILE_SIZE_MB = DRIVE_MAX_FILE_SIZE_BYTES / (1024 * 1024);
+const configuredMaxFileSizeMb = Number(process.env.MAX_FILE_SIZE_MB || DEFAULT_MAX_FILE_SIZE_MB);
+const MAX_DRIVE_FILE_SIZE = Math.min(
+  DRIVE_MAX_FILE_SIZE_BYTES,
+  (Number.isFinite(configuredMaxFileSizeMb) ? Math.max(1, configuredMaxFileSizeMb) : DEFAULT_MAX_FILE_SIZE_MB) * 1024 * 1024
 );
 
-const upload = multer({
-  storage: multer.memoryStorage(),
-
-  limits: {
-    fileSize: uploadLimitMb * 1024 * 1024
-  },
-
-  fileFilter: (_req, file, cb) => {
-    const allowed =
-      /^(video\/|image\/|application\/pdf|application\/msword|application\/vnd\.openxmlformats-officedocument\.|text\/plain)/i.test(
-        file.mimetype
-      );
-
-    cb(
-      allowed ? null : new Error("This file type is not allowed."),
-      allowed
-    );
-  }
-});
+const ALLOWED_UPLOAD_MIME = /^(video\/|image\/|application\/pdf|application\/msword|application\/octet-stream|application\/vnd\.openxmlformats-officedocument\.|text\/plain)/i;
 
 // =====================================
 // LOCAL JSON DATABASE (temporary local development storage)
@@ -852,34 +839,6 @@ async function createUserSubfolder(name, parentFolderId) {
 }
 
 // =====================================
-// UPLOAD FILE TO GOOGLE DRIVE
-// =====================================
-
-async function uploadToDrive(file, folderId) {
- const drive = await driveClient();
-
-  const { Readable } = require("stream");
-
-  const result = await drive.files.create({
-    requestBody: {
-      name: path
-        .basename(file.originalname)
-        .replace(/[\\/]/g, "_"),
-      parents: [folderId]
-    },
-
-    media: {
-      mimeType: file.mimetype,
-      body: Readable.from(file.buffer)
-    },
-
-    fields: "id,name,mimeType,size,webViewLink"
-  });
-
-  return result.data;
-}
-
-// =====================================
 // CREATE INITIAL ADMIN
 // =====================================
 
@@ -1504,225 +1463,191 @@ app.get(
 );
 
 // =====================================
-// USER - UPLOAD FILE TO SELECTED DRIVE FOLDER
+// USER - CREATE GOOGLE DRIVE RESUMABLE UPLOAD SESSION
 // =====================================
 
-app.post(
-  "/api/files/upload",
-  requireAuth,
-  (req, res) => {
+async function resolveUploadDestination(user, body) {
+  const personalFolderId = await ensureUserDriveFolder(user);
+  const folderMode = String(body.folderMode || "existing");
+  let destinationFolderId = personalFolderId;
+  let destinationFolderName = "My main folder";
 
-    upload.single("file")(
-      req,
-      res,
-      async error => {
-
-        if (error) {
-          return res.status(400).json({
-            error: error.message
-          });
-        }
-
-        if (!req.file) {
-          return res.status(400).json({
-            error: "Choose a file first."
-          });
-        }
-
-        try {
-          const user = await findUserById(
-            req.currentUser.id
-          );
-
-          if (!user || !user.active) {
-            return res.status(401).json({ error: "Your account is unavailable." });
-          }
-
-          const personalFolderId = await ensureUserDriveFolder(user);
-
-          const folderMode = String(
-            req.body.folderMode || "existing"
-          );
-
-          let destinationFolderId =
-            user.drive_folder_id;
-
-          let destinationFolderName =
-            "My main folder";
-
-
-          // =====================================
-          // OPTION 1: CREATE NEW FOLDER
-          // =====================================
-
-          if (folderMode === "new") {
-
-            const folderName = String(
-              req.body.newFolderName || ""
-            ).trim();
-
-            if (
-              !folderName ||
-              folderName.length > 80
-            ) {
-              return res.status(400).json({
-                error: "Folder name must be between 1 and 80 characters."
-              });
-            }
-
-            // Check for duplicate folder names.
-            const existingFolders =
-              await listUserSubfolders(
-                user.drive_folder_id
-              );
-
-            const duplicate = existingFolders.find(
-              folder =>
-                String(folder.name || "").toLowerCase() ===
-                folderName.toLowerCase()
-            );
-
-            if (duplicate) {
-              return res.status(409).json({
-                error: "A folder with this name already exists. Select it from Existing folder."
-              });
-            }
-
-            // Create new folder inside this user's root folder.
-            const createdFolder =
-              await createUserSubfolder(
-                folderName,
-                user.drive_folder_id
-              );
-
-            destinationFolderId = createdFolder.id;
-
-            destinationFolderName = createdFolder.name;
-          }
-
-
-          // =====================================
-          // OPTION 2: USE EXISTING FOLDER
-          // =====================================
-
-          else if (folderMode === "existing") {
-
-            const requestedFolderId = String(
-              req.body.folderId ||
-              user.drive_folder_id
-            );
-
-            // User's root folder is also selectable.
-            if (
-              requestedFolderId === user.drive_folder_id
-            ) {
-              destinationFolderId =
-                user.drive_folder_id;
-            }
-
-            else {
-
-              // Only allow direct subfolders belonging
-              // to this authenticated user's root folder.
-              const existingFolders =
-                await listUserSubfolders(
-                  user.drive_folder_id
-                );
-
-              const allowedFolder =
-                existingFolders.find(
-                  folder =>
-                    folder.id === requestedFolderId
-                );
-
-              if (!allowedFolder) {
-                return res.status(400).json({
-                  error: "Selected folder is invalid. Refresh the folder list and try again."
-                });
-              }
-
-              destinationFolderId = allowedFolder.id;
-
-              destinationFolderName = allowedFolder.name;
-            }
-          }
-
-          else {
-            return res.status(400).json({
-              error: "Invalid folder selection."
-            });
-          }
-
-
-          // =====================================
-          // UPLOAD ACTUAL FILE TO GOOGLE DRIVE
-          // =====================================
-
-          const file = await uploadToDrive(
-            req.file,
-            destinationFolderId
-          );
-
-          const fileId = crypto.randomUUID();
-
-          const createdAt = new Date().toISOString();
-
-
-          // =====================================
-          // SAVE FILE METADATA IN GOOGLE SHEETS
-          // =====================================
-
-          await appendRow("Files", [
-            fileId,
-            user.id,
-            file.name,
-            file.mimeType,
-            String(
-              Number(file.size || req.file.size)
-            ),
-            file.id,
-            createdAt
-          ]);
-
-
-          // =====================================
-          // SUCCESS RESPONSE
-          // =====================================
-
-          return res.status(201).json({
-            ok: true,
-
-            message: "File uploaded successfully.",
-
-            destinationFolder: destinationFolderName,
-
-            file: {
-              id: fileId,
-              name: file.name,
-              size: Number(
-                file.size || req.file.size
-              ),
-              mimeType: file.mimeType
-            }
-          });
-
-        } catch (uploadError) {
-
-          console.error(
-            "Upload failed:",
-            uploadError
-          );
-
-          return res.status(500).json({
-            error:
-              "Upload failed. " +
-              uploadError.message
-          });
-        }
+  if (folderMode === "new") {
+    const folderName = String(body.newFolderName || "").trim();
+    if (!folderName || folderName.length > 80) {
+      throw new Error("Folder name must be between 1 and 80 characters.");
+    }
+    const existingFolders = await listUserSubfolders(personalFolderId);
+    if (existingFolders.some(folder => String(folder.name || "").toLowerCase() === folderName.toLowerCase())) {
+      const error = new Error("A folder with this name already exists. Select it from Existing folder.");
+      error.status = 409;
+      throw error;
+    }
+    const createdFolder = await createUserSubfolder(folderName, personalFolderId);
+    destinationFolderId = createdFolder.id;
+    destinationFolderName = createdFolder.name;
+  } else if (folderMode === "existing") {
+    const requestedFolderId = String(body.folderId || personalFolderId);
+    if (requestedFolderId === personalFolderId) {
+      destinationFolderId = personalFolderId;
+    } else {
+      const existingFolders = await listUserSubfolders(personalFolderId);
+      const allowedFolder = existingFolders.find(folder => folder.id === requestedFolderId);
+      if (!allowedFolder) {
+        const error = new Error("Selected folder is invalid. Refresh the folder list and try again.");
+        error.status = 400;
+        throw error;
       }
-    );
+      destinationFolderId = allowedFolder.id;
+      destinationFolderName = allowedFolder.name;
+    }
+  } else {
+    const error = new Error("Invalid folder selection.");
+    error.status = 400;
+    throw error;
   }
-);
+
+  return { destinationFolderId, destinationFolderName };
+}
+
+app.post("/api/files/upload-session", requireAuth, async (req, res) => {
+  try {
+    const user = await findUserById(req.currentUser.id);
+    if (!user || !user.active) {
+      return res.status(401).json({ error: "Your account is unavailable." });
+    }
+
+    const name = path.basename(String(req.body.name || "")).replace(/[\\/]/g, "_").trim();
+    const mimeType = String(req.body.mimeType || "application/octet-stream");
+    const size = Number(req.body.size);
+
+    if (!name || name.length > 255) {
+      return res.status(400).json({ error: "A valid file name is required (maximum 255 characters)." });
+    }
+    if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_DRIVE_FILE_SIZE) {
+      return res.status(413).json({ error: `File size must be between 1 byte and ${Math.floor(MAX_DRIVE_FILE_SIZE / (1024 * 1024))} MB.` });
+    }
+    if (!ALLOWED_UPLOAD_MIME.test(mimeType)) {
+      return res.status(400).json({ error: "This file type is not allowed." });
+    }
+
+    const { destinationFolderId, destinationFolderName } = await resolveUploadDestination(user, req.body);
+    const oauth = createOAuthClient();
+    const connection = await getClientDriveConnection();
+    oauth.setCredentials({ refresh_token: connection.refreshToken });
+    const tokenResult = await oauth.getAccessToken();
+    const accessToken = typeof tokenResult === "string" ? tokenResult : tokenResult.token;
+    if (!accessToken) throw new Error("Could not obtain Google Drive access token.");
+
+    // The browser origin is forwarded so Google's upload endpoint can apply CORS
+    // headers to the resumable session used by this same-origin application.
+    const origin = String(req.headers.origin || "");
+    const response = await oauth.request({
+      url: "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable",
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json; charset=UTF-8",
+        "X-Upload-Content-Type": mimeType,
+        "X-Upload-Content-Length": String(size),
+        ...(origin ? { Origin: origin } : {})
+      },
+      data: {
+        name,
+        mimeType,
+        parents: [destinationFolderId]
+      },
+      validateStatus: status => status >= 200 && status < 300
+    });
+
+    const sessionUrl = response.headers.location || response.headers.Location;
+    if (!sessionUrl || !String(sessionUrl).startsWith("https://www.googleapis.com/")) {
+      throw new Error("Google Drive did not return a valid resumable upload session.");
+    }
+
+    const uploadProof = signSession({
+      uid: user.id,
+      exp: Math.floor(Date.now() / 1000) + 60 * 60 * 6,
+      purpose: "drive-upload-complete",
+      folderId: destinationFolderId,
+      folderName: destinationFolderName,
+      name,
+      mimeType,
+      size,
+      nonce: crypto.randomUUID()
+    });
+
+    return res.json({
+      ok: true,
+      sessionUrl,
+      uploadProof,
+      chunkSize: 8 * 1024 * 1024,
+      destinationFolder: destinationFolderName
+    });
+  } catch (error) {
+    console.error("Create upload session failed:", error.message);
+    return res.status(error.status || 500).json({ error: error.message || "Could not start Google Drive upload." });
+  }
+});
+
+// =====================================
+// USER - FINALIZE GOOGLE DRIVE UPLOAD AND SAVE SHEETS METADATA
+// =====================================
+
+app.post("/api/files/upload-complete", requireAuth, async (req, res) => {
+  try {
+    const proof = verifySession(String(req.body.uploadProof || ""));
+    if (!proof || proof.purpose !== "drive-upload-complete" || proof.uid !== req.currentUser.id) {
+      return res.status(403).json({ error: "Upload authorization expired. Please start the upload again." });
+    }
+
+    const driveFileId = String(req.body.driveFileId || "");
+    if (!driveFileId || driveFileId.length > 256) {
+      return res.status(400).json({ error: "Google Drive file ID is missing." });
+    }
+
+    const drive = await driveClient();
+    const result = await drive.files.get({
+      fileId: driveFileId,
+      fields: "id,name,mimeType,size,parents,trashed"
+    });
+    const uploaded = result.data;
+
+    if (uploaded.trashed || !(uploaded.parents || []).includes(proof.folderId)) {
+      return res.status(403).json({ error: "Uploaded file does not belong to the selected folder." });
+    }
+    if (String(uploaded.size || "") !== String(proof.size)) {
+      return res.status(400).json({ error: "Uploaded file size does not match the selected file." });
+    }
+
+    const existing = (await getFiles()).find(item => item.drive_file_id === driveFileId && item.user_id === req.currentUser.id);
+    if (existing) {
+      return res.json({ ok: true, message: "File is already saved.", destinationFolder: proof.folderName, file: { id: existing.id, name: existing.name, size: existing.size, mimeType: existing.mime_type } });
+    }
+
+    const fileId = crypto.randomUUID();
+    const createdAt = new Date().toISOString();
+    await appendRow("Files", [
+      fileId,
+      req.currentUser.id,
+      uploaded.name || proof.name,
+      uploaded.mimeType || proof.mimeType,
+      String(Number(uploaded.size || proof.size)),
+      uploaded.id,
+      createdAt
+    ]);
+
+    return res.status(201).json({
+      ok: true,
+      message: "File uploaded successfully.",
+      destinationFolder: proof.folderName,
+      file: { id: fileId, name: uploaded.name || proof.name, size: Number(uploaded.size || proof.size), mimeType: uploaded.mimeType || proof.mimeType }
+    });
+  } catch (error) {
+    console.error("Finalize upload failed:", error);
+    return res.status(500).json({ error: "Upload completed in Drive, but saving its details failed. " + error.message });
+  }
+});
 
 // =====================================
 // USER - DOWNLOAD OWN FILE
