@@ -18,6 +18,13 @@ document.addEventListener("DOMContentLoaded", () => {
   const backButton = document.getElementById("backToPasswordPrompt");
   const saveButton = document.getElementById("saveNewPassword");
 
+  // Record login-page visits, including anonymous visitors.
+  void fetch("/api/activity/page", {
+    method: "POST", credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ page: "login" }), keepalive: true
+  });
+
   let loggedInUser = null;
 
 

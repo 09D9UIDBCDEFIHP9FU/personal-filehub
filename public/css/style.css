@@ -255,6 +255,43 @@ input:focus {
     margin: 0 0 48px 5px;
 }
 
+.sidebar-account {
+    margin: 10px 4px 0;
+    padding: 13px 11px;
+    border: 1px solid #bfdbfe;
+    border-radius: 10px;
+    background: linear-gradient(135deg, #eff6ff, #dbeafe);
+    box-shadow: 0 4px 12px rgba(37, 99, 235, 0.08);
+    min-width: 0;
+}
+
+.sidebar-account-label {
+    display: block;
+    color: var(--muted);
+    font-size: 9px;
+    letter-spacing: .08em;
+    margin-bottom: 5px;
+}
+
+.sidebar-account strong,
+.sidebar-account span:last-child {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.sidebar-account strong {
+    color: var(--ink);
+    font-size: 11px;
+    margin-bottom: 4px;
+}
+
+.sidebar-account span:last-child {
+    color: var(--muted);
+    font-size: 10px;
+}
+
 .side-label {
     padding: 0 10px;
     margin-bottom: 13px;
@@ -614,12 +651,33 @@ td strong {
     color: var(--muted);
 }
 
+.file-actions {
+    display: flex;
+    align-items: center;
+    gap: 13px;
+    flex-shrink: 0;
+}
+
 .download {
     font-size: 11px;
     color: var(--blue);
     text-decoration: none;
     font-weight: 700;
 }
+
+.delete-file-btn {
+    border: 1px solid #f0c8cc;
+    background: #fff7f7;
+    color: #bd3545;
+    border-radius: 7px;
+    padding: 7px 10px;
+    font-size: 10px;
+    font-weight: 700;
+    cursor: pointer;
+}
+
+.delete-file-btn:hover { background: #ffeded; }
+.delete-file-btn:disabled { opacity: .6; cursor: wait; }
 
 /* =====================================
    TABLET RESPONSIVE
@@ -682,7 +740,21 @@ td strong {
         display: none;
     }
 
+    .sidebar-account {
+        order: 3;
+        flex: 0 0 100%;
+        width: 100%;
+        max-width: none;
+        margin: 10px 0 0;
+        padding: 9px 11px;
+    }
+
+    .sidebar-account-label { display: none; }
+    .sidebar-account strong { font-size: 10px; margin-bottom: 2px; }
+    .sidebar-account span:last-child { font-size: 9px; }
+
     .side-bottom {
+        order: 2;
         margin: 0 0 0 auto;
         border: 0;
         padding: 0;
@@ -700,6 +772,10 @@ td strong {
     .topbar {
         align-items: flex-start;
     }
+
+    .file-row { gap: 8px; }
+    .file-actions { gap: 8px; }
+    .delete-file-btn { padding: 6px 7px; }
 
     .topbar h1 {
         font-size: 25px;

@@ -3,6 +3,13 @@
 
 document.addEventListener("DOMContentLoaded", () => {
 
+  // Record authenticated user dashboard visits.
+  void fetch("/api/activity/page", {
+    method: "POST", credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ page: "dashboard" }), keepalive: true
+  });
+
   const $ = id => document.getElementById(id);
 
   const fileInput = $("fileInput");
@@ -134,6 +141,11 @@ document.addEventListener("DOMContentLoaded", () => {
         window.location.replace("/admin.html");
         return;
       }
+
+      const sidebarName = $("sidebarUserName");
+      const sidebarEmail = $("sidebarUserEmail");
+      if (sidebarName) sidebarName.textContent = data.user.name || "User";
+      if (sidebarEmail) sidebarEmail.textContent = data.user.email || "";
 
       await Promise.all([
         loadFolders(),
@@ -343,12 +355,23 @@ document.addEventListener("DOMContentLoaded", () => {
 
             </div>
 
-            <a
-              class="download"
-              href="/api/files/${encodeURIComponent(file.id)}/download"
-            >
-              Download ↓
-            </a>
+            <div class="file-actions">
+              <a
+                class="download"
+                href="/api/files/${encodeURIComponent(file.id)}/download"
+              >
+                Download ↓
+              </a>
+              <button
+                class="delete-file-btn"
+                type="button"
+                data-file-id="${esc(file.id)}"
+                data-file-name="${esc(file.name)}"
+                aria-label="Delete ${esc(file.name)}"
+              >
+                Delete
+              </button>
+            </div>
 
           </div>
         `;
@@ -365,6 +388,34 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
   }
+
+
+  // =====================================
+  // DELETE FILE FROM GOOGLE DRIVE
+  // =====================================
+
+  $("filesList").addEventListener("click", async event => {
+    const button = event.target.closest(".delete-file-btn");
+    if (!button) return;
+
+    const fileId = button.dataset.fileId;
+    const fileName = button.dataset.fileName || "this file";
+    if (!fileId || !window.confirm(`Delete "${fileName}" from Google Drive? This cannot be undone.`)) return;
+
+    button.disabled = true;
+    button.textContent = "Deleting...";
+    try {
+      await api(`/api/files/${encodeURIComponent(fileId)}`, { method: "DELETE" });
+      await loadFiles();
+      uploadMessage.textContent = "File deleted from Google Drive.";
+      uploadMessage.style.color = "#16834a";
+    } catch (error) {
+      button.disabled = false;
+      button.textContent = "Delete";
+      uploadMessage.textContent = error.message;
+      uploadMessage.style.color = "#bd4a4a";
+    }
+  });
 
 
   // =====================================

@@ -117,7 +117,12 @@ async function init() {
       return;
     }
 
-    // Admin profile is intentionally removed from sidebar.
+    // Record authenticated admin page visits for the audit trail.
+    void fetch("/api/activity/page", {
+      method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ page: "admin" }), keepalive: true
+    });
     await loadUsers();
 
   } catch (error) {
@@ -187,6 +192,9 @@ async function loadUsers() {
               : "—"}
           </td>
 
+          <td>${user.lastLoginAt ? new Date(user.lastLoginAt).toLocaleString() : "Never"}</td>
+          <td>${user.lastLogoutAt ? new Date(user.lastLogoutAt).toLocaleString() : "—"}</td>
+
           <td>
 
             <button
@@ -219,7 +227,7 @@ async function loadUsers() {
 
       : `
         <tr>
-          <td colspan="6" class="empty">
+          <td colspan="8" class="empty">
             No invited users yet.
           </td>
         </tr>
@@ -228,7 +236,7 @@ async function loadUsers() {
   } catch (error) {
     tbody.innerHTML = `
       <tr>
-        <td colspan="6" class="empty">
+        <td colspan="8" class="empty">
           ${escapeHtml(error.message)}
         </td>
       </tr>
@@ -446,7 +454,7 @@ document.getElementById("usersTable").addEventListener(
       if (deleteButton) {
 
         const confirmed = confirm(
-          "Delete this account from the portal? Existing Google Drive files are not deleted."
+          "Permanently delete this user account AND their Google Drive folder with its contents? This cannot be undone."
         );
 
         if (!confirmed) return;
@@ -477,7 +485,6 @@ document.getElementById("refreshUsers").addEventListener(
   "click",
   loadUsers
 );
-
 
 // =====================================
 // LOGOUT

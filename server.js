@@ -50,6 +50,45 @@ app.use(express.json({ limit: "1mb" }));
 app.use(express.urlencoded({ extended: false }));
 app.use(express.static(path.join(__dirname, "public")));
 
+// Give every request a trace ID for correlating server and client errors.
+app.use((req, res, next) => {
+  req.id = crypto.randomUUID();
+  res.setHeader("X-Request-ID", req.id);
+  next();
+});
+
+// Capture API failures in the private SystemLogs sheet queue.
+app.use((req, res, next) => {
+  res.on("finish", () => {
+    if (!req.path.startsWith("/api/") || req.path === "/api/system/client-log") return;
+    if (res.statusCode >= 400) {
+      logSystemEvent(req, "API_REQUEST_FAILED", {
+        level: res.statusCode >= 500 ? "ERROR" : "WARN",
+        statusCode: res.statusCode, service: "api",
+        message: `${req.method} ${req.path} returned HTTP ${res.statusCode}`
+      });
+    }
+  });
+  next();
+});
+
+// Capture server-side API failures for the admin audit trail. Request bodies,
+// passwords, cookies, and query strings are deliberately never recorded.
+app.use((req, res, next) => {
+  res.on("finish", () => {
+    const isApiRequest = req.path.startsWith("/api/");
+    const isAuditEndpoint = req.path === "/api/activity/page" || req.path === "/api/admin/activity-logs";
+    const isLoginAttempt = req.path === "/api/auth/login";
+    if (isApiRequest && res.statusCode >= 400 && !isAuditEndpoint && !isLoginAttempt) {
+      void logActivity(req, res.statusCode >= 500 ? "SERVER_ERROR" : "API_ERROR", {
+        status: String(res.statusCode),
+        details: `${req.method} ${req.path} returned HTTP ${res.statusCode}`
+      });
+    }
+  });
+  next();
+});
+
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 10,
@@ -97,7 +136,8 @@ function readLocalDatabase() {
     const data = JSON.parse(fs.readFileSync(LOCAL_DB_FILE, "utf8"));
     return {
       users: Array.isArray(data.users) ? data.users : [],
-      files: Array.isArray(data.files) ? data.files : []
+      files: Array.isArray(data.files) ? data.files : [],
+      logs: Array.isArray(data.logs) ? data.logs : []
     };
   } catch (error) {
     throw new Error(`Local database file is invalid: ${error.message}`);
@@ -198,6 +238,235 @@ async function getFiles() {
   return readLocalDatabase().files;
 }
 
+// =====================================
+// DEVELOPER SYSTEM LOGGING (separate from ActivityLogs)
+// =====================================
+const SYSTEM_LOG_HEADERS = [
+  "timestamp", "level", "event", "email", "role", "request_id",
+  "method", "endpoint", "status_code", "service", "error_code",
+  "message", "details", "environment", "ip", "user_agent"
+];
+const systemLogQueue = [];
+let systemLogSheetReady = false;
+let systemLogSheetSetupPromise = null;
+let systemLogFlushPromise = null;
+let systemLogRetryAfter = 0;
+let systemLogFailureCount = 0;
+const SYSTEM_LOG_BATCH_SIZE = 25;
+const SYSTEM_LOG_QUEUE_LIMIT = 2000;
+
+function safeLogText(value, max = 500) {
+  return String(value == null ? "" : value)
+    .replace(/(authorization|cookie|password|token|secret|api[_-]?key)\s*[:=]\s*[^,;\s]+/ig, "$1=[REDACTED]")
+    .replace(/[\r\n\t]+/g, " ")
+    .slice(0, max);
+}
+
+function logSystemEvent(req, event, options = {}) {
+  const user = options.user || req?.currentUser || null;
+  const row = [
+    new Date().toISOString(),
+    safeLogText(options.level || "ERROR", 20),
+    safeLogText(event || "SYSTEM_EVENT", 80),
+    safeLogText(user?.email || options.email || "", 254).toLowerCase(),
+    safeLogText(user?.role || options.role || "anonymous", 20),
+    safeLogText(req?.id || options.requestId || "", 80),
+    safeLogText(req?.method || options.method || "", 12),
+    safeLogText(req?.path || options.endpoint || "", 180),
+    safeLogText(options.statusCode ?? "", 12),
+    safeLogText(options.service || "backend", 40),
+    safeLogText(options.errorCode || "", 100),
+    safeLogText(options.message || "", 500),
+    safeLogText(options.details || "", 1000),
+    safeLogText(process.env.NODE_ENV || "development", 30),
+    safeLogText(req?.ip || "", 80),
+    safeLogText(req?.get?.("user-agent") || "", 300)
+  ];
+  if (systemLogQueue.length >= SYSTEM_LOG_QUEUE_LIMIT) systemLogQueue.shift();
+  systemLogQueue.push(row);
+  void flushSystemLogs();
+}
+
+async function ensureSystemLogsSheet() {
+  if (systemLogSheetReady) return;
+  if (systemLogSheetSetupPromise) return systemLogSheetSetupPromise;
+  systemLogSheetSetupPromise = (async () => {
+    const sheets = await getSheetsApi();
+    const spreadsheetId = getSpreadsheetId();
+    const metadata = await sheets.spreadsheets.get({
+      spreadsheetId,
+      fields: "sheets.properties(sheetId,title)"
+    });
+    const exists = (metadata.data.sheets || []).some(item => item.properties?.title === "SystemLogs");
+    if (!exists) {
+      try {
+        await sheets.spreadsheets.batchUpdate({
+          spreadsheetId,
+          requestBody: { requests: [{ addSheet: { properties: { title: "SystemLogs" } } }] }
+        });
+      } catch (error) {
+        // A concurrent instance may have created the tab. Do not issue another read here.
+        if (!/already exists|duplicate/i.test(String(error.message || ""))) throw error;
+      }
+    }
+    // Write the header without reading the sheet; this avoids extra Sheets read quota.
+    await sheets.spreadsheets.values.update({
+      spreadsheetId,
+      range: "'SystemLogs'!A1:P1",
+      valueInputOption: "RAW",
+      requestBody: { values: [SYSTEM_LOG_HEADERS] }
+    });
+    systemLogSheetReady = true;
+  })().catch(error => {
+    systemLogSheetSetupPromise = null;
+    throw error;
+  });
+  return systemLogSheetSetupPromise;
+}
+
+async function flushSystemLogs() {
+  if (systemLogFlushPromise || !systemLogQueue.length || !isSheetsConnected() || Date.now() < systemLogRetryAfter) return systemLogFlushPromise;
+  systemLogFlushPromise = (async () => {
+    await ensureSystemLogsSheet();
+    while (systemLogQueue.length) {
+      const batch = systemLogQueue.splice(0, SYSTEM_LOG_BATCH_SIZE);
+      try {
+        const sheets = await getSheetsApi();
+        await sheets.spreadsheets.values.append({
+          spreadsheetId: getSpreadsheetId(),
+          range: "'SystemLogs'!A:P",
+          valueInputOption: "RAW",
+          insertDataOption: "INSERT_ROWS",
+          requestBody: { values: batch }
+        });
+        systemLogFailureCount = 0;
+        systemLogRetryAfter = 0;
+      } catch (error) {
+        // Put the batch back at the front; a later interval/request retries it.
+        systemLogQueue.unshift(...batch);
+        if (systemLogQueue.length > SYSTEM_LOG_QUEUE_LIMIT) systemLogQueue.length = SYSTEM_LOG_QUEUE_LIMIT;
+        systemLogFailureCount = Math.min(systemLogFailureCount + 1, 8);
+        systemLogRetryAfter = Date.now() + Math.min(300000, 5000 * (2 ** systemLogFailureCount));
+        console.error("System log flush failed:", error.message);
+        break;
+      }
+    }
+  })().catch(error => {
+    systemLogSheetReady = false;
+    systemLogSheetSetupPromise = null;
+    systemLogFailureCount = Math.min(systemLogFailureCount + 1, 8);
+    systemLogRetryAfter = Date.now() + Math.min(300000, 5000 * (2 ** systemLogFailureCount));
+    console.error("System log setup failed:", error.message);
+  }).finally(() => { systemLogFlushPromise = null; });
+  return systemLogFlushPromise;
+}
+setInterval(() => { void flushSystemLogs(); }, 5000).unref();
+
+const ACTIVITY_LOG_HEADERS = [
+  "timestamp", "event", "actor_id", "name", "email", "role",
+  "page", "status", "details", "ip", "user_agent"
+];
+
+async function ensureActivityLogsSheet() {
+  if (!isSheetsConnected()) return;
+  const sheets = await getSheetsApi();
+  const spreadsheetId = getSpreadsheetId();
+  const metadata = await sheets.spreadsheets.get({
+    spreadsheetId,
+    fields: "sheets.properties(sheetId,title)"
+  });
+  const tabs = metadata.data.sheets || [];
+  let activityTab = tabs.find(item => item.properties.title === "ActivityLogs");
+  if (!activityTab) {
+    try {
+      await sheets.spreadsheets.batchUpdate({
+        spreadsheetId,
+        requestBody: { requests: [{ addSheet: { properties: { title: "ActivityLogs" } } }] }
+      });
+    } catch (error) {
+      // Another concurrent request may have created the tab first.
+      const refreshed = await sheets.spreadsheets.get({
+        spreadsheetId,
+        fields: "sheets.properties(title)"
+      });
+      if (!(refreshed.data.sheets || []).some(item => item.properties.title === "ActivityLogs")) {
+        throw error;
+      }
+    }
+  }
+  const header = await sheets.spreadsheets.values.get({
+    spreadsheetId,
+    range: "'ActivityLogs'!A1:K1"
+  });
+  const current = (header.data.values || [[]])[0] || [];
+  if (ACTIVITY_LOG_HEADERS.some((value, index) => String(current[index] || "") !== value)) {
+    await sheets.spreadsheets.values.update({
+      spreadsheetId,
+      range: "'ActivityLogs'!A1:K1",
+      valueInputOption: "RAW",
+      requestBody: { values: [ACTIVITY_LOG_HEADERS] }
+    });
+  }
+}
+
+async function logActivity(req, event, options = {}) {
+  try {
+    const user = options.user || req?.currentUser || null;
+    const values = [
+      new Date().toISOString(),
+      String(event || "EVENT").slice(0, 60),
+      String(user?.id || options.actorId || ""),
+      String(user?.name || options.name || "").slice(0, 120),
+      String(user?.email || options.email || "").slice(0, 254).toLowerCase(),
+      String(user?.role || options.role || "anonymous").slice(0, 20),
+      String(options.page || req?.path || "").slice(0, 180),
+      String(options.status || "OK").slice(0, 30),
+      String(options.details || "").slice(0, 500),
+      String(req?.ip || "").slice(0, 80),
+      String(req?.get?.("user-agent") || "").slice(0, 300)
+    ];
+
+    if (isSheetsConnected()) {
+      await ensureActivityLogsSheet();
+      const sheets = await getSheetsApi();
+      await sheets.spreadsheets.values.append({
+        spreadsheetId: getSpreadsheetId(),
+        range: "'ActivityLogs'!A:K",
+        valueInputOption: "RAW",
+        insertDataOption: "INSERT_ROWS",
+        requestBody: { values: [values] }
+      });
+    } else {
+      const db = readLocalDatabase();
+      db.logs.push(Object.fromEntries(ACTIVITY_LOG_HEADERS.map((key, index) => [key, values[index]])));
+      if (db.logs.length > 10000) db.logs = db.logs.slice(-10000);
+      writeLocalDatabase(db);
+    }
+  } catch (error) {
+    console.error("Activity log write failed:", error.message);
+    logSystemEvent(req, "GOOGLE_SHEETS_ACTIVITY_LOG_WRITE_FAILED", { level: "ERROR", service: "google-sheets", errorCode: error.code || error.errors?.[0]?.reason || "", message: error.message });
+  }
+}
+
+async function getActivityLogs(limit = 300) {
+  const max = Math.min(1000, Math.max(1, Number(limit) || 300));
+  let rows;
+  if (isSheetsConnected()) {
+    await ensureActivityLogsSheet();
+    rows = await readSheetRows("ActivityLogs", "A2:K");
+  } else {
+    rows = readLocalDatabase().logs.map(log => ACTIVITY_LOG_HEADERS.map(key => log[key] || ""));
+  }
+  return rows.slice(-max).reverse().map(row => ({
+    timestamp: String(row[0] || ""), event: String(row[1] || ""),
+    actorId: String(row[2] || ""), name: String(row[3] || ""),
+    email: String(row[4] || ""), role: String(row[5] || ""),
+    page: String(row[6] || ""), status: String(row[7] || ""),
+    details: String(row[8] || ""), ip: String(row[9] || ""),
+    userAgent: String(row[10] || "")
+  }));
+}
+
 async function findUserByEmail(email) {
   const normalized = String(email || "").trim().toLowerCase();
   return (await getUsers()).find(user => user.email === normalized) || null;
@@ -214,13 +483,18 @@ async function appendRow(tab, values) {
   if (isSheetsConnected()) {
     const sheets = await getSheetsApi();
     const spreadsheetId = getSpreadsheetId();
-    await sheets.spreadsheets.values.append({
-      spreadsheetId,
-      range: `'${tab}'!${allowedRanges[tab]}`,
-      valueInputOption: "RAW",
-      insertDataOption: "INSERT_ROWS",
-      requestBody: { values: [values.map(value => value == null ? "" : value)] }
-    });
+    try {
+      await sheets.spreadsheets.values.append({
+        spreadsheetId,
+        range: `'${tab}'!${allowedRanges[tab]}`,
+        valueInputOption: "RAW",
+        insertDataOption: "INSERT_ROWS",
+        requestBody: { values: [values.map(value => value == null ? "" : value)] }
+      });
+    } catch (error) {
+      logSystemEvent(null, "GOOGLE_SHEETS_WRITE_FAILED", { level: "ERROR", service: "google-sheets", errorCode: error.code || error.errors?.[0]?.reason || "", message: error.message, details: `tab=${tab}; operation=append` });
+      throw error;
+    }
     return;
   }
 
@@ -884,6 +1158,20 @@ async function ensureInitialAdmin() {
 // HEALTH CHECK
 // =====================================
 
+const clientLogLimiter = rateLimit({ windowMs: 60 * 1000, limit: 20, standardHeaders: true, legacyHeaders: false });
+app.post("/api/system/client-log", clientLogLimiter, (req, res) => {
+  const payload = req.body || {};
+  const allowedEvents = new Set(["CLIENT_JS_ERROR", "CLIENT_UNHANDLED_REJECTION", "CLIENT_API_FAILURE"]);
+  const event = allowedEvents.has(String(payload.event || "")) ? String(payload.event) : "CLIENT_ERROR";
+  logSystemEvent(req, event, {
+    level: "ERROR", service: "frontend", statusCode: payload.statusCode || "",
+    endpoint: payload.endpoint || "", method: payload.method || "",
+    errorCode: payload.errorCode || "", message: payload.message || "Client-side error",
+    details: `source=${safeLogText(payload.source || "", 180)}; line=${safeLogText(payload.line || "", 12)}; column=${safeLogText(payload.column || "", 12)}`
+  });
+  res.status(202).json({ ok: true });
+});
+
 app.get("/api/health", async (_req, res) => {
   try {
     const users = await getUsers();
@@ -931,12 +1219,28 @@ app.post(
           user.password_hash
         )
       ) {
+        logSystemEvent(req, "LOGIN_FAILED", { level: "WARN", statusCode: 401, service: "auth", email, role: user?.role || "unknown", message: "Invalid credentials or inactive account." });
+        await logActivity(req, "LOGIN_FAILED", {
+          email,
+          name: user?.name || "",
+          role: user?.role || "unknown",
+          page: "/",
+          status: "FAILED",
+          details: "Invalid credentials or account disabled."
+        });
         return res.status(401).json({
           error: "Invalid email or password, or account disabled."
         });
       }
 
       setAuthCookie(res, user);
+      logSystemEvent(req, "LOGIN_SUCCESS", { level: "INFO", statusCode: 200, service: "auth", user, message: "User authenticated successfully." });
+      await logActivity(req, "LOGIN_SUCCESS", {
+        user,
+        page: user.role === "admin" ? "/admin.html" : "/dashboard.html",
+        status: "SUCCESS",
+        details: "User authenticated successfully."
+      });
 
       return res.json({
         user: safeUser(user),
@@ -946,6 +1250,7 @@ app.post(
 
     } catch (error) {
       console.error("Login failed:", error);
+      logSystemEvent(req, "LOGIN_SERVICE_ERROR", { level: "ERROR", statusCode: 503, service: "auth", errorCode: error.code || error.errors?.[0]?.reason || "", message: error.message });
 
       return res.status(503).json({
         error: "Login service temporarily unavailable."
@@ -1037,12 +1342,23 @@ app.post(
 // AUTH - LOGOUT
 // =====================================
 
-app.post("/api/auth/logout", (_req, res) => {
+app.post("/api/auth/logout", async (req, res) => {
+  try {
+    const payload = verifySession(readCookie(req, COOKIE_NAME));
+    const user = payload ? await findUserById(payload.uid) : null;
+    if (user) {
+      await logActivity(req, "LOGOUT", {
+        user,
+        page: user.role === "admin" ? "/admin.html" : "/dashboard.html",
+        status: "SUCCESS",
+        details: "User logged out."
+      });
+    }
+  } catch (error) {
+    console.error("Logout audit lookup failed:", error.message);
+  }
   clearAuthCookie(res);
-
-  res.json({
-    ok: true
-  });
+  res.json({ ok: true });
 });
 
 // =====================================
@@ -1088,6 +1404,34 @@ app.get("/api/auth/me", async (req, res) => {
 });
 
 // =====================================
+// PAGE VIEW AUDIT (login page may be anonymous)
+// =====================================
+
+app.post("/api/activity/page", async (req, res) => {
+  try {
+    const page = String(req.body.page || "").trim();
+    const allowedPages = new Set(["login", "admin", "dashboard"]);
+    if (!allowedPages.has(page)) return res.status(400).json({ error: "Invalid page." });
+
+    const payload = verifySession(readCookie(req, COOKIE_NAME));
+    const user = payload ? await findUserById(payload.uid) : null;
+    if (page !== "login" && (!user || !user.active)) {
+      return res.status(401).json({ error: "Authentication required." });
+    }
+    await logActivity(req, "PAGE_VIEW", {
+      user: user && user.active ? user : null,
+      page: `/${page === "login" ? "" : page === "admin" ? "admin.html" : "dashboard.html"}`,
+      status: user ? "AUTHENTICATED" : "ANONYMOUS",
+      details: user ? "Page opened." : "Login page opened without an active session."
+    });
+    return res.json({ ok: true });
+  } catch (error) {
+    console.error("Page activity logging failed:", error.message);
+    return res.status(503).json({ error: "Could not record page activity." });
+  }
+});
+
+// =====================================
 // ADMIN - LIST USERS
 // =====================================
 
@@ -1096,18 +1440,20 @@ app.get(
   requireAdmin,
   async (_req, res) => {
     try {
-      const users = (await getUsers())
+      const [allUsers, activityLogs] = await Promise.all([getUsers(), getActivityLogs(1000)]);
+      const users = allUsers
         .filter(user => user.role === "user")
-        .sort((a, b) =>
-          String(b.created_at).localeCompare(
-            String(a.created_at)
-          )
-        )
-        .map(safeUser);
+        .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))
+        .map(user => {
+          const userEvents = activityLogs.filter(log => log.actorId === user.id || log.email === user.email);
+          return {
+            ...safeUser(user),
+            lastLoginAt: userEvents.find(log => log.event === "LOGIN_SUCCESS")?.timestamp || "",
+            lastLogoutAt: userEvents.find(log => log.event === "LOGOUT")?.timestamp || ""
+          };
+        });
 
-      return res.json({
-        users
-      });
+      return res.json({ users });
 
     } catch (error) {
       console.error(
@@ -1121,6 +1467,20 @@ app.get(
     }
   }
 );
+
+// =====================================
+// ADMIN - ACTIVITY / LOGIN LOGS
+// =====================================
+
+app.get("/api/admin/activity-logs", requireAdmin, async (req, res) => {
+  try {
+    const logs = await getActivityLogs(req.query.limit || 300);
+    return res.json({ logs });
+  } catch (error) {
+    console.error("Activity log retrieval failed:", error);
+    return res.status(503).json({ error: "Could not load activity logs." });
+  }
+});
 
 // =====================================
 // ADMIN - CREATE USER
@@ -1203,6 +1563,12 @@ app.post(
       ];
 
       await appendRow("Users", newUser);
+      await logActivity(req, "USER_CREATED", {
+        user: req.currentUser,
+        page: "/admin.html",
+        status: "SUCCESS",
+        details: `Admin created user ${email}.`
+      });
 
       return res.status(201).json({
         user: {
@@ -1284,6 +1650,12 @@ app.patch(
         password_hash: newPasswordHash,
         password_change_pending: true
       });
+      await logActivity(req, "USER_PASSWORD_RESET", {
+        user: req.currentUser,
+        page: "/admin.html",
+        status: "SUCCESS",
+        details: `Admin reset the password for ${user.email}. Password value was not recorded.`
+      });
 
       return res.json({
         ok: true,
@@ -1319,7 +1691,14 @@ app.patch(
         });
       }
 
-      await updateUser(user.id, { active: parseBoolean(req.body.active) });
+      const nextActive = parseBoolean(req.body.active);
+      await updateUser(user.id, { active: nextActive });
+      await logActivity(req, nextActive ? "USER_ENABLED" : "USER_DISABLED", {
+        user: req.currentUser,
+        page: "/admin.html",
+        status: "SUCCESS",
+        details: `Admin ${nextActive ? "enabled" : "disabled"} ${user.email}.`
+      });
 
       return res.json({
         ok: true
@@ -1355,11 +1734,31 @@ app.delete(
         });
       }
 
-      await deleteUserAndFiles(user.id);
+      // Deleting a Drive folder permanently deletes descendants owned by the
+      // connected Drive account. Do not remove database rows if Drive deletion fails.
+      if (user.drive_folder_id) {
+        const drive = await driveClient();
+        try {
+          await drive.files.delete({
+            fileId: user.drive_folder_id,
+            supportsAllDrives: true
+          });
+        } catch (driveError) {
+          if (Number(driveError.code || driveError.response?.status) !== 404) {
+            throw driveError;
+          }
+        }
+      }
 
-      return res.json({
-        ok: true
+      await deleteUserAndFiles(user.id);
+      await logActivity(req, "USER_DELETED", {
+        user: req.currentUser,
+        page: "/admin.html",
+        status: "SUCCESS",
+        details: `Admin deleted user ${user.email} and their Drive folder.`
       });
+
+      return res.json({ ok: true, driveFolderDeleted: !!user.drive_folder_id });
 
     } catch (error) {
       console.error(
@@ -1577,6 +1976,7 @@ app.post("/api/files/upload-session", requireAuth, async (req, res) => {
       nonce: crypto.randomUUID()
     });
 
+    logSystemEvent(req, "DRIVE_UPLOAD_SESSION_CREATED", { level: "INFO", statusCode: 200, service: "google-drive", user, message: "Resumable upload session created.", details: `name=${name}; size=${size}; mimeType=${mimeType}` });
     return res.json({
       ok: true,
       sessionUrl,
@@ -1586,6 +1986,7 @@ app.post("/api/files/upload-session", requireAuth, async (req, res) => {
     });
   } catch (error) {
     console.error("Create upload session failed:", error.message);
+    logSystemEvent(req, "DRIVE_UPLOAD_SESSION_FAILED", { level: "ERROR", statusCode: error.status || 500, service: "google-drive", errorCode: error.code || error.errors?.[0]?.reason || "", message: error.message });
     return res.status(error.status || 500).json({ error: error.message || "Could not start Google Drive upload." });
   }
 });
@@ -1637,6 +2038,7 @@ app.post("/api/files/upload-complete", requireAuth, async (req, res) => {
       createdAt
     ]);
 
+    logSystemEvent(req, "DRIVE_UPLOAD_COMPLETED", { level: "INFO", statusCode: 201, service: "google-drive", message: "Drive upload verified and file metadata saved.", details: `fileId=${fileId}; name=${uploaded.name || proof.name}; size=${uploaded.size || proof.size}` });
     return res.status(201).json({
       ok: true,
       message: "File uploaded successfully.",
@@ -1645,7 +2047,65 @@ app.post("/api/files/upload-complete", requireAuth, async (req, res) => {
     });
   } catch (error) {
     console.error("Finalize upload failed:", error);
+    logSystemEvent(req, "DRIVE_UPLOAD_FINALIZE_FAILED", { level: "ERROR", statusCode: 500, service: "google-drive-or-sheets", errorCode: error.code || error.errors?.[0]?.reason || "", message: error.message });
     return res.status(500).json({ error: "Upload completed in Drive, but saving its details failed. " + error.message });
+  }
+});
+
+
+// =====================================
+// USER - DELETE OWN FILE FROM GOOGLE DRIVE AND DATABASE
+// =====================================
+
+async function removeFileRecord(fileId) {
+  if (isSheetsConnected()) {
+    const sheets = await getSheetsApi();
+    const [rows, metadata] = await Promise.all([
+      readSheetRows("Files", "A2:G"),
+      sheets.spreadsheets.get({
+        spreadsheetId: getSpreadsheetId(),
+        fields: "sheets.properties(sheetId,title)"
+      })
+    ]);
+    const index = rows.findIndex(row => String(row[0] || "") === String(fileId));
+    if (index < 0) throw new Error("File record not found in Google Sheets.");
+    const filesSheet = (metadata.data.sheets || []).find(item => item.properties.title === "Files");
+    if (!filesSheet) throw new Error("Google Sheet tab 'Files' was not found.");
+    await sheets.spreadsheets.batchUpdate({
+      spreadsheetId: getSpreadsheetId(),
+      requestBody: { requests: [{ deleteDimension: {
+        range: { sheetId: filesSheet.properties.sheetId, dimension: "ROWS", startIndex: index + 1, endIndex: index + 2 }
+      }}] }
+    });
+    return;
+  }
+
+  const db = readLocalDatabase();
+  db.files = db.files.filter(item => String(item.id) !== String(fileId));
+  writeLocalDatabase(db);
+}
+
+app.delete("/api/files/:id", requireAuth, async (req, res) => {
+  try {
+    const file = (await getFiles()).find(item =>
+      item.id === req.params.id && item.user_id === req.currentUser.id
+    );
+    if (!file) return res.status(404).json({ error: "File not found." });
+    if (!file.drive_file_id) return res.status(400).json({ error: "Google Drive file ID is missing." });
+
+    const drive = await driveClient();
+    try {
+      await drive.files.delete({ fileId: file.drive_file_id });
+    } catch (driveError) {
+      // A file already removed from Drive can still have a stale Sheets row.
+      if (Number(driveError.code || driveError.response?.status) !== 404) throw driveError;
+    }
+
+    await removeFileRecord(file.id);
+    return res.json({ ok: true, message: "File deleted from Google Drive and FileHub." });
+  } catch (error) {
+    console.error("Delete file failed:", error);
+    return res.status(500).json({ error: "Could not delete the file from Google Drive. " + (error.message || "") });
   }
 });
 
@@ -1770,13 +2230,18 @@ async function getSheetsApi() {
 }
 
 async function readSheetRows(tab, columnsRange) {
-  const sheets = await getSheetsApi();
-  const result = await sheets.spreadsheets.values.get({
-    spreadsheetId: getSpreadsheetId(),
-    range: `'${tab}'!${columnsRange}`,
-    valueRenderOption: "UNFORMATTED_VALUE"
-  });
-  return result.data.values || [];
+  try {
+    const sheets = await getSheetsApi();
+    const result = await sheets.spreadsheets.values.get({
+      spreadsheetId: getSpreadsheetId(),
+      range: `'${tab}'!${columnsRange}`,
+      valueRenderOption: "UNFORMATTED_VALUE"
+    });
+    return result.data.values || [];
+  } catch (error) {
+    logSystemEvent(null, "GOOGLE_SHEETS_READ_FAILED", { level: "ERROR", service: "google-sheets", errorCode: error.code || error.errors?.[0]?.reason || "", message: error.message, details: `tab=${tab}; range=${columnsRange}` });
+    throw error;
+  }
 }
 
 // Start Sheets authorization
@@ -2072,9 +2537,10 @@ app.get("/api/admin/drive/status", requireAdmin, async (_req, res) => {
 // GLOBAL ERROR HANDLER
 // =====================================
 
-app.use((error, _req, res, _next) => {
+app.use((error, req, res, _next) => {
 
   console.error(error);
+  logSystemEvent(req, "UNHANDLED_BACKEND_ERROR", { level: "ERROR", statusCode: 500, service: "backend", errorCode: error.code || error.errors?.[0]?.reason || "", message: error.message });
 
   res.status(500).json({
     error: "Unexpected server error."
